@@ -115,30 +115,19 @@ function buildRows() {
   list.innerHTML = "";
   PLATFORMS.forEach((definition) => {
     const li = document.createElement("li");
-    li.className = "platform-row";
+    li.className = "platform-card";
+
+    const top = document.createElement("div");
+    top.className = "platform-top";
 
     const icon = document.createElement("span");
     icon.className = "platform-icon";
     icon.setAttribute("aria-hidden", "true");
-    icon.innerHTML = platformIcon(definition.id, 32);
-
-    const main = document.createElement("div");
-    main.className = "platform-main";
+    icon.innerHTML = platformIcon(definition.id, 26);
 
     const name = document.createElement("p");
     name.className = "platform-name";
     name.textContent = definition.name;
-
-    const desc = document.createElement("p");
-    desc.className = "platform-desc";
-    desc.textContent = definition.desc;
-
-    const switchWrap = document.createElement("div");
-    switchWrap.className = "switch-wrap";
-
-    const state = document.createElement("span");
-    state.className = "switch-state";
-    state.setAttribute("aria-hidden", "true");
 
     const label = document.createElement("label");
     label.className = "switch";
@@ -153,13 +142,22 @@ function buildRows() {
     track.setAttribute("aria-hidden", "true");
     label.append(input, track);
 
-    input.addEventListener("change", () => toggle(definition, input));
+    const desc = document.createElement("p");
+    desc.className = "platform-desc";
+    desc.textContent = definition.desc;
+    desc.title = definition.desc;
 
-    switchWrap.append(state, label);
-    main.append(name, desc);
-    li.append(icon, main, switchWrap);
+    input.addEventListener("change", () => toggle(definition, input));
+    // 点卡片任意位置都能切换；开关本身交给 label 处理，避免点两次
+    li.addEventListener("click", (event) => {
+      if (event.target.closest(".switch")) return;
+      input.click();
+    });
+
+    top.append(icon, name, label);
+    li.append(top, desc);
     list.appendChild(li);
-    rows.set(definition.id, { input, state });
+    rows.set(definition.id, { input, card: li });
   });
   list.setAttribute("aria-busy", "false");
 }
@@ -172,7 +170,7 @@ function paint() {
     const on = stored[platform.id] === true;
     row.input.checked = on;
     row.input.setAttribute("aria-checked", on ? "true" : "false");
-    row.state.textContent = on ? "已开启" : "关闭";
+    row.card.classList.toggle("is-on", on);
     if (on) enabled += 1;
   });
   summary.textContent = `${enabled} / ${PLATFORMS.length} 已开启`;
