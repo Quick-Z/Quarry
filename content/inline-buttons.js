@@ -74,6 +74,7 @@
       all: initial;
     }
     .wrap {
+      position: relative;
       display: inline-flex;
       align-items: stretch;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
@@ -122,6 +123,33 @@
     .btn[data-state="done"] { background: rgba(15, 123, 108, 0.92); opacity: 1; }
     .btn[data-state="error"] { background: rgba(176, 59, 59, 0.94); opacity: 1; }
     .btn[data-state="running"] { background: rgba(35, 131, 226, 0.9); opacity: 1; }
+    .bar {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 2px;
+      overflow: hidden;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.18s ease;
+    }
+    .wrap[data-running="true"] .bar { opacity: 1; }
+    .bar i {
+      display: block;
+      width: 0%;
+      height: 100%;
+      border-radius: 2px;
+      background: linear-gradient(90deg, rgba(255, 255, 255, 0.72), #fff, rgba(255, 255, 255, 0.72));
+      background-size: 200% 100%;
+      box-shadow: 0 0 6px rgba(255, 255, 255, 0.5);
+      transition: width 0.3s ease;
+      animation: quarry-bar-shimmer 1.6s linear infinite;
+    }
+    @keyframes quarry-bar-shimmer {
+      from { background-position: 200% 0; }
+      to { background-position: -200% 0; }
+    }
     .ico { width: 12px; height: 12px; display: block; flex: 0 0 auto; }
     .stack {
       display: flex;
@@ -215,14 +243,29 @@
     return u;
   }
 
+  const IG_POST_PATH = /^\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|tv)\/[A-Za-z0-9_-]+/;
+
+  function instagramCanonical(pathname) {
+    const hit = String(pathname || "").match(/^\/(?:[A-Za-z0-9._]+\/)?(p|reel|tv)\/([A-Za-z0-9_-]+)/);
+    return hit ? `https://www.instagram.com/${hit[1]}/${hit[2]}/` : "";
+  }
+
   function instagramPostUrl(node) {
     if (node.__quarryDetailPost) return location.href.split("#")[0];
     const time = node.querySelector("time");
-    const fromTime = time && absoluteAnchor(time.closest("a[href]"), node, /(^|\.)instagram\.com$/, /^\/(?:p|reel|tv)\/[A-Za-z0-9_-]+/);
-    if (fromTime) return `https://www.instagram.com${fromTime.pathname.match(/^\/(?:p|reel|tv)\/[A-Za-z0-9_-]+/)[0]}/`;
-    for (const a of node.querySelectorAll('a[href^="/p/"], a[href^="/reel/"], a[href^="/tv/"]')) {
-      const u = absoluteAnchor(a, node, /(^|\.)instagram\.com$/, /^\/(?:p|reel|tv)\/[A-Za-z0-9_-]+/);
-      if (u) return `https://www.instagram.com${u.pathname.match(/^\/(?:p|reel|tv)\/[A-Za-z0-9_-]+/)[0]}/`;
+    const fromTime = time && absoluteAnchor(time.closest("a[href]"), node, /(^|\.)instagram\.com$/, IG_POST_PATH);
+    if (fromTime) {
+      const canonical = instagramCanonical(fromTime.pathname);
+      if (canonical) return canonical;
+    }
+    const links = [...node.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]')];
+    if (node.matches('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]')) links.unshift(node);
+    for (const a of links) {
+      const u = absoluteAnchor(a, node, /(^|\.)instagram\.com$/, IG_POST_PATH);
+      if (u) {
+        const canonical = instagramCanonical(u.pathname);
+        if (canonical) return canonical;
+      }
     }
     return "";
   }
@@ -253,6 +296,32 @@
     return "";
   }
 
+  function facebookCanonical(raw) {
+    let u = null;
+    try {
+      u = new URL(raw, location.origin);
+    } catch (e) {
+      return "";
+    }
+    if (u.protocol !== "https:" || !/(^|\.)facebook\.com$/i.test(u.hostname)) return "";
+    const reel = u.pathname.match(/^\/reel\/(\d+)/i);
+    if (reel) return `https://www.facebook.com/reel/${reel[1]}`;
+    if (/^\/watch\/?$/i.test(u.pathname)) {
+      const v = u.searchParams.get("v") || "";
+      return v ? `https://www.facebook.com/watch/?v=${encodeURIComponent(v)}` : "";
+    }
+    // 帖子 / 视频 / 图片详情页的查询参数里可能带着访问上下文，原样保留最稳妥
+    if (
+      /^\/permalink\.php$/i.test(u.pathname) ||
+      /^\/photo/i.test(u.pathname) ||
+      /\/videos\/\d+/i.test(u.pathname) ||
+      /\/(?:posts|permalink)\//i.test(u.pathname)
+    ) {
+      return u.href.split("#")[0];
+    }
+    return "";
+  }
+
   function facebookPostUrl(node) {
     const selectors = [
       'a[href*="/posts/"]',
@@ -260,14 +329,21 @@
       'a[href*="story_fbid="]',
       'a[href*="/videos/"]',
       'a[href*="/reel/"]',
+      'a[href*="/watch"]',
       'a[href*="/photo"]'
     ];
     for (const sel of selectors) {
       for (const a of node.querySelectorAll(sel)) {
-        const u = absoluteAnchor(a, node, /(^|\.)facebook\.com$/, /.*/);
-        if (u) return u.href.split("#")[0];
+        if (!node.contains(a)) continue;
+        const url = facebookCanonical(a.getAttribute("href"));
+        if (url) return url;
+      }
+      if (node.matches(sel)) {
+        const url = facebookCanonical(node.getAttribute("href"));
+        if (url) return url;
       }
     }
+    if (node.__quarryDetailPost) return facebookCanonical(location.href);
     return "";
   }
 
@@ -484,7 +560,10 @@
   function youtubeContainers() {
     const nodes = [];
     if (location.pathname === "/watch") {
-      markDetail(nodes, document.querySelector("#player-container, #movie_player, ytd-player"));
+      markDetail(
+        nodes,
+        document.querySelector("#player-container-inner, #player-container, #movie_player, ytd-player")
+      );
     } else if (/^\/shorts\//.test(location.pathname)) {
       markDetail(
         nodes,
@@ -585,9 +664,53 @@
     return outermost(nodes);
   }
 
+  const IG_RESERVED = new Set([
+    "explore",
+    "reels",
+    "stories",
+    "accounts",
+    "direct",
+    "about",
+    "legal",
+    "developer",
+    "p",
+    "reel",
+    "tv",
+    "s",
+    "emails",
+    "session",
+    "challenge",
+    "privacy",
+    "terms",
+    "help",
+    "api",
+    "oauth",
+    "ads",
+    "business",
+    "creators",
+    "directory",
+    "topics",
+    "locations",
+    "invites",
+    "download",
+    "press",
+    "jobs",
+    "security",
+    "music",
+    "ar",
+    "graphql",
+    "ajax",
+    "web"
+  ]);
+
+  function instagramProfilePath() {
+    const hit = location.pathname.match(/^\/([A-Za-z0-9._]+)\/?(?:reels\/?)?$/);
+    return !!hit && !IG_RESERVED.has(hit[1].toLowerCase());
+  }
+
   function instagramContainers() {
-    if (/^\/(?:p|reel|tv)\/[A-Za-z0-9_-]+/.test(location.pathname)) {
-      const nodes = [];
+    const nodes = [];
+    if (IG_POST_PATH.test(location.pathname)) {
       const detail =
         document.querySelector("article") ||
         document.querySelector('div[role="dialog"]') ||
@@ -595,7 +718,24 @@
       markDetail(nodes, detail);
       return outermost(nodes);
     }
-    return outermost(document.querySelectorAll("article"));
+    document.querySelectorAll("article").forEach((node) => nodes.push(node));
+    if (!nodes.length || instagramProfilePath()) {
+      document
+        .querySelectorAll('main a[href*="/p/"], main a[href*="/reel/"], main a[href*="/tv/"]')
+        .forEach((a) => {
+          let u = null;
+          try {
+            u = new URL(a.getAttribute("href"), location.origin);
+          } catch (e) {
+            return;
+          }
+          if (IG_POST_PATH.test(u.pathname)) {
+            a.__quarryGridPost = true;
+            nodes.push(a);
+          }
+        });
+    }
+    return outermost(nodes);
   }
 
   function wechatContainers() {
@@ -608,10 +748,12 @@
 
   const CONFIG = {
     wechat: { top: 10, containers: wechatContainers, postUrlOf: () => location.href.split("#")[0] },
-    instagram: { top: 64, containers: instagramContainers, postUrlOf: instagramPostUrl },
-    xhs: { top: 8, containers: xhsContainers, postUrlOf: xhsPostUrl },
+    instagram: { top: 64, detailTop: 12, gridTop: 8, containers: instagramContainers, postUrlOf: instagramPostUrl },
+    xhs: { top: 8, detailOffset: 54, containers: xhsContainers, postUrlOf: xhsPostUrl },
     x: {
       top: 54,
+      mediaTop: 10,
+      mediaAnchor: true,
       containers: () => {
         let nodes = [...document.querySelectorAll('article[data-testid="tweet"]')];
         if (!nodes.length) nodes = [...document.querySelectorAll("article")];
@@ -621,11 +763,13 @@
     },
     facebook: {
       top: 58,
+      mediaBox: true,
       containers: () => outermost(document.querySelectorAll('div[role="article"]')),
       postUrlOf: facebookPostUrl
     },
     pinterest: {
-      top: 10,
+      top: 64,
+      detailTop: 10,
       containers: pinterestContainers,
       postUrlOf: pinterestPostUrl
     },
@@ -642,6 +786,7 @@
     },
     douyin: {
       top: 10,
+      detailTop: 60,
       fixed: true,
       containers: douyinContainers,
       postUrlOf: douyinPostUrl
@@ -653,6 +798,7 @@
     },
     bilibili: {
       top: 10,
+      detailOffset: 54,
       containers: bilibiliContainers,
       postUrlOf: bilibiliPostUrl
     }
@@ -770,10 +916,61 @@
     if (box) box.classList.remove("show");
   }
 
+  function mediaBoxTop(article) {
+    const rootRect = article.getBoundingClientRect();
+    if (!rootRect.width || !rootRect.height) return null;
+    let bestTop = null;
+    for (const node of article.querySelectorAll("video, img")) {
+      const rect = node.getBoundingClientRect();
+      const style = getComputedStyle(node);
+      if (rect.width < 160 || rect.height < 160) continue;
+      if (rect.top < rootRect.top - 2 || rect.bottom > rootRect.bottom + 2) continue;
+      if (rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) continue;
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) continue;
+      if (bestTop == null || rect.top < bestTop) bestTop = rect.top;
+    }
+    if (bestTop == null) return null;
+    return Math.max(CONFIG.top, Math.round(bestTop - rootRect.top + 10));
+  }
+
+  function hostPlacement(article, detail, anchor, boxTop) {
+    let top = CONFIG.top;
+    if (boxTop != null) top = boxTop;
+    else if (detail && CONFIG.detailTop != null) top = CONFIG.detailTop;
+    else if (article.__quarryGridPost && CONFIG.gridTop != null) top = CONFIG.gridTop;
+    else if (anchor && anchor !== article && CONFIG.mediaTop != null) top = CONFIG.mediaTop;
+
+    let side = CONFIG.side || "right";
+    let offset = CONFIG.offset != null ? CONFIG.offset : 10;
+    if (detail) {
+      if (CONFIG.detailSide) side = CONFIG.detailSide;
+      if (CONFIG.detailOffset != null) offset = CONFIG.detailOffset;
+    } else if (article.__quarryGridPost) {
+      if (CONFIG.gridSide) side = CONFIG.gridSide;
+      if (CONFIG.gridOffset != null) offset = CONFIG.gridOffset;
+    } else if (anchor && anchor !== article) {
+      if (CONFIG.mediaSide) side = CONFIG.mediaSide;
+      if (CONFIG.mediaOffset != null) offset = CONFIG.mediaOffset;
+    }
+    return { top, side, offset };
+  }
+
+  function applyPlacement(host, place) {
+    host.style.setProperty("top", `${place.top}px`);
+    if (place.side === "left") {
+      host.style.setProperty("left", `${place.offset}px`);
+      host.style.setProperty("right", "auto");
+    } else {
+      host.style.setProperty("right", `${place.offset}px`);
+      host.style.setProperty("left", "auto");
+    }
+  }
+
   function decorate(article) {
     if (!enabled || !article) return;
     const url = CONFIG.postUrlOf(article);
     const detail = isDetailNode(article);
+    const boxTop = CONFIG.mediaBox ? mediaBoxTop(article) : null;
     let existing = article.__quarryHost;
     if (!existing || !existing.isConnected) {
       article.__quarryHost = null;
@@ -788,7 +985,7 @@
         hideNotice(existing);
         resetButtons(existing);
       }
-      if (url && detail) {
+      if (url && (detail || (CONFIG.mediaAnchor && existing.__quarryAnchor === article))) {
         // 详情页首屏常常先挂出外层容器、后挂图片/播放器；媒体出现后把按钮补挪进去
         const nextAnchor = detailMediaAnchor(article) || article;
         if (existing.__quarryAnchor !== nextAnchor) {
@@ -799,6 +996,7 @@
           }
         }
       }
+      if (!CONFIG.fixed) applyPlacement(existing, hostPlacement(article, detail, existing.__quarryAnchor || article, boxTop));
       return;
     }
     if (!url) return;
@@ -809,16 +1007,16 @@
       if (duplicate) return;
     }
 
-    const anchor = (detail && detailMediaAnchor(article)) || article;
+    const mediaAnchor = detail || CONFIG.mediaAnchor ? detailMediaAnchor(article) : null;
+    const anchor = mediaAnchor || article;
     if (!CONFIG.fixed) ensurePositioned(anchor);
 
+    const place = hostPlacement(article, detail, anchor, boxTop);
     const host = document.createElement("div");
     host.setAttribute(HOST_ATTR, "");
     host.dataset.url = url;
     host.style.setProperty("position", CONFIG.fixed ? "fixed" : "absolute");
-    host.style.setProperty("top", `${CONFIG.top}px`);
-    host.style.setProperty("right", "10px");
-    if (CONFIG.fixed) host.style.setProperty("left", "auto");
+    applyPlacement(host, place);
     host.style.setProperty("z-index", "2147483000");
     host.style.setProperty("pointer-events", "none");
     host.__quarryTarget = article;
@@ -835,6 +1033,11 @@
     const downBtn = makeButton("下载", DOWN_ICON);
     downBtn.addEventListener("click", (ev) => onTaskClick(ev, host));
     wrap.append(downBtn);
+
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    bar.innerHTML = "<i></i>";
+    wrap.append(bar);
 
     const notice = document.createElement("div");
     notice.className = "notice";
@@ -864,8 +1067,14 @@
         }
         const visible = rect.bottom > 0 && rect.top < window.innerHeight;
         host.style.setProperty("visibility", visible ? "visible" : "hidden");
-        host.style.setProperty("top", `${Math.max(6, rect.top + CONFIG.top)}px`);
-        host.style.setProperty("right", `${Math.max(8, window.innerWidth - rect.right + 10)}px`);
+        host.style.setProperty("top", `${Math.max(6, rect.top + place.top)}px`);
+        if (place.side === "left") {
+          host.style.setProperty("left", `${Math.max(8, rect.left + place.offset)}px`);
+          host.style.setProperty("right", "auto");
+        } else {
+          host.style.setProperty("right", `${Math.max(8, window.innerWidth - rect.right + place.offset)}px`);
+          host.style.setProperty("left", "auto");
+        }
       };
       const observer = typeof ResizeObserver === "function" ? new ResizeObserver(track) : null;
       if (observer) observer.observe(article);
@@ -898,12 +1107,29 @@
     else delete btn.dataset.state;
   }
 
+  function setProgress(host, ratio, active) {
+    if (!host || !host.shadowRoot) return;
+    const wrap = host.shadowRoot.querySelector(".wrap");
+    const fill = host.shadowRoot.querySelector(".bar > i");
+    if (!wrap || !fill) return;
+    const value = Math.max(0, Math.min(1, Number(ratio) || 0));
+    if (active) {
+      wrap.dataset.running = "true";
+      fill.style.width = `${Math.round(value * 100)}%`;
+    } else {
+      delete wrap.dataset.running;
+      fill.style.width = "0%";
+    }
+  }
+
   function resetButtons(host) {
     const btn = buttonOf(host);
     if (!btn) return;
     btn.disabled = false;
     delete btn.dataset.state;
+    btn.title = "打包成 zip 下载到本地";
     setLabel(btn, btn.dataset.label || "下载");
+    setProgress(host, 0, false);
   }
 
   function panelBusy(host) {
@@ -937,6 +1163,7 @@
     }
 
     setBusy(host, "下载中…");
+    setProgress(host, 0.03, true);
 
     let res = null;
     try {
@@ -953,7 +1180,10 @@
       return;
     }
 
-    if (res.ahead > 0) setLabel(buttonOf(host), "排队中…", "running");
+    if (res.ahead > 0) {
+      setLabel(buttonOf(host), "排队中…", "running");
+      setProgress(host, 0, false);
+    }
 
     const timer = setTimeout(() => {
       const row = tasks.get(res.id);
@@ -966,6 +1196,22 @@
     tasks.set(res.id, { panel: host, timer });
   }
 
+  function updateTaskProgress(id, msg) {
+    const row = tasks.get(id);
+    if (!row) return;
+    const btn = buttonOf(row.panel);
+    if (!btn) return;
+    if (msg.status === "queued") {
+      setLabel(btn, "排队中…", "running");
+      setProgress(row.panel, 0, false);
+      return;
+    }
+    const ratio = Math.max(0, Math.min(1, Number(msg.ratio) || 0));
+    setLabel(btn, "下载中…", "running");
+    setProgress(row.panel, ratio, true);
+    btn.title = `${msg.label || "下载中"} · ${Math.round(ratio * 100)}%`;
+  }
+
   function finishTask(id, msg) {
     const row = tasks.get(id);
     if (!row) return;
@@ -974,7 +1220,9 @@
     const btn = buttonOf(row.panel);
 
     if (msg.ok) {
+      setProgress(row.panel, 1, true);
       setLabel(btn, "已下载", "done");
+      if (btn) btn.title = "已下载";
       const name = String(msg.zipName || "").trim() || "帖子.zip";
       const failed = Number(msg.failed) || 0;
       showNotice(
@@ -989,7 +1237,9 @@
       return;
     }
 
+    setProgress(row.panel, 0, false);
     setLabel(btn, "下载失败", "error");
+    if (btn) btn.title = msg.error || "下载失败";
     showToast(msg.needLogin ? "还没登录，先在这个浏览器里登录再试下载" : msg.error || "这次没有下载成功", "error");
     setTimeout(() => {
       if (panelBusy(row.panel)) return;
@@ -1104,8 +1354,9 @@
 
   try {
     chrome.runtime.onMessage.addListener((msg) => {
-      if (!msg || msg.type !== "quarry:inline-result" || !msg.id) return;
-      finishTask(msg.id, msg);
+      if (!msg || !msg.id) return;
+      if (msg.type === "quarry:inline-result") finishTask(msg.id, msg);
+      else if (msg.type === "quarry:inline-progress") updateTaskProgress(msg.id, msg);
     });
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== "local" || !changes[SETTINGS_KEY]) return;

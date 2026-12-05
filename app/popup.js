@@ -35,6 +35,7 @@ async function init() {
   [
     "btn-settings",
     "url-input",
+    "btn-clear-url",
     "btn-download-url",
     "paste-progress",
     "paste-bar",
@@ -50,6 +51,7 @@ async function init() {
   });
 
   els.btnSettings.addEventListener("click", openSettings);
+  els.btnClearUrl.addEventListener("click", clearUrl);
   els.btnDownloadUrl.addEventListener("click", onDownload);
   els.btnPasteCancel.addEventListener("click", onCancel);
   els.btnPasteFolder.addEventListener("click", openDownloadFolder);
@@ -122,6 +124,17 @@ function setNote(text, kind = "") {
   setLiveNote(els.pasteNote, text, kind, "paste-note");
 }
 
+function clearUrl() {
+  if (urlView === "running") return;
+  els.urlInput.value = "";
+  urlView = "idle";
+  urlJob = null;
+  urlJobId = "";
+  setNote("");
+  render();
+  els.urlInput.focus();
+}
+
 function setProgress(ratio, label) {
   const box = els.pasteProgress;
   if (!box) return;
@@ -151,6 +164,7 @@ function hideDone() {
 
 function render() {
   hideDone();
+  els.btnClearUrl.classList.toggle("hidden", !els.urlInput.value || urlView === "running");
 
   if (urlView === "running") {
     els.btnDownloadUrl.textContent =

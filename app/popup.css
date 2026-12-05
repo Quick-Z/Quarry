@@ -285,6 +285,31 @@ button:focus-visible {
   color: var(--faint);
 }
 
+.paste-clear {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+}
+
+.paste-clear:hover {
+  background: var(--tint-2);
+  color: var(--ink);
+}
+
+.paste-clear svg {
+  width: 13px;
+  height: 13px;
+}
+
 .paste-go {
   flex: 0 0 auto;
   min-width: 57px;

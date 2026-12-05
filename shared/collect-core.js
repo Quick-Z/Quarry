@@ -163,7 +163,7 @@ async function resolveTab(url, tabId) {
 /* 页面脚本                                                            */
 /* ------------------------------------------------------------------ */
 
-const COLLECTOR_VERSION = 12;
+const COLLECTOR_VERSION = 18;
 const BRIDGE_PROTOCOL = 4;
 
 async function pingBridge(tabId) {
@@ -354,6 +354,7 @@ export function mediaCandidates(url, platform, fallbacks = []) {
   } else if (platform === "facebook") {
     push(noStp(raw));
     push(raw);
+    extra.forEach(push);
   } else if (platform === "x") {
     push(twimgOrig(raw));
     push(raw);
@@ -534,8 +535,10 @@ export async function fetchBinary(candidates, opts = {}) {
         }
         return { blob, url };
       } catch (e) {
-        if (e && (e.aborted || e.tooLarge)) throw e;
+        if (e && e.aborted) throw e;
         lastError = e;
+        // 最高清晰度超过大小上限时换下一档，别整条视频直接判失败
+        if (e && e.tooLarge) break;
         if (e && e.stalled) break;
       }
     }

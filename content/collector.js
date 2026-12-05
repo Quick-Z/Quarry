@@ -8,7 +8,7 @@
  * 不写任何东西回页面，不点关注、不点赞；只有 Instagram 多图会点「下一张」把图翻完。
  */
 (() => {
-  const VERSION = 12;
+  const VERSION = 18;
   // S5 / S6：版本号和 teardown 不再挂在 window 上（页面可写、可零成本识别），也不再替换全局 postMessage。
   // 改成私有探测事件：已有实例在捕获阶段回 { version, teardown } 并拦下事件。
   // 版本一样或更新就跳过；旧的先摘掉监听再装新的，老标签页不用刷新也能用上新采集器（后台按版本号补注入）。
@@ -552,7 +552,7 @@
       case "x":
         return collectX();
       case "facebook":
-        return collectFacebook();
+        return collectFacebook(url);
       case "pinterest":
         return collectPinterest();
       case "youtube":
@@ -1068,6 +1068,143 @@
   /* ------------------------------------------------------------------ */
 
   const FB_NOISE = /^(赞|评论|分享|所有心情|最相关|写评论|Like|Comment|Share|All reactions|Most relevant)$/i;
+  const FB_TEXT_NOISE =
+    /^(赞|评论|分享|所有心情|最相关|写评论|查看更多|查看成效分析|速推.*|还没有任何评论哦|Like|Comment|Share|All reactions|Most relevant|See more)$/i;
+  const FB_POST_LINK =
+    'a[href*="/posts/"], a[href*="story_fbid"], a[href*="/videos/"], a[href*="/reel/"], a[href*="/watch"], a[href*="/photo"]';
+
+  /** 从帖子链接里认出视频 id：/reel/、/videos/、watch/?v=、video.php?v= */
+  function fbVideoId(value) {
+    const raw = String(value || "");
+    const hit =
+      raw.match(/\/reel\/(\d{5,})/i) ||
+      raw.match(/\/videos\/(?:[^/?#]+\/)?(\d{5,})/i) ||
+      raw.match(/[?&]v=(\d{5,})/i) ||
+      raw.match(/\/video\.php\?[^#]*\bv=(\d{5,})/i) ||
+      raw.match(/\/share\/[rv]\/(\d{5,})/i);
+    return hit ? hit[1] : "";
+  }
+
+  function fbVideoQuality(entry) {
+    const quality = String((entry && entry.metadata && entry.metadata.quality) || "").toUpperCase();
+    if (quality === "HD") return 3;
+    if (quality === "SD") return 2;
+    return 1;
+  }
+
+  /** 视频页把每个清晰度的 mp4 直链放在内嵌 JSON 的 progressive_urls 里，按视频 id 建表 */
+  function fbVideoUrlMap() {
+    const map = new Map();
+    const add = (id, list) => {
+      const key = String(id || "");
+      if (!key || !Array.isArray(list) || !list.length) return;
+      const bucket = map.get(key) || [];
+      list.forEach((entry) => {
+        const url = decodeText((entry && (entry.progressive_url || entry.url)) || "");
+        if (!/^https:\/\//i.test(url) || !/\.mp4(\?|$)/i.test(url)) return;
+        if (bucket.some((row) => row.url === url)) return;
+        bucket.push({ url, quality: fbVideoQuality(entry) });
+      });
+      if (!bucket.length) return;
+      bucket.sort((a, b) => b.quality - a.quality);
+      map.set(key, bucket);
+    };
+
+    const visit = (node, depth, seen) => {
+      if (!node || typeof node !== "object" || depth > 24) return;
+      if (seen.has(node)) return;
+      seen.add(node);
+      if (Array.isArray(node)) {
+        node.forEach((child) => visit(child, depth + 1, seen));
+        return;
+      }
+      if (Array.isArray(node.progressive_urls)) {
+        const manifestId = (node.dash_manifest_urls || [])
+          .map((row) => fbVideoId(row && row.manifest_url))
+          .find(Boolean);
+        add(node.id || node.video_id || manifestId, node.progressive_urls);
+      }
+      Object.values(node).forEach((child) => {
+        if (child && typeof child === "object") visit(child, depth + 1, seen);
+      });
+    };
+
+    const seen = new WeakSet();
+    $$('script[type="application/json"]').forEach((script) => {
+      const text = script.textContent || "";
+      if (!text.includes("progressive_urls")) return;
+      const json = parseJson(text);
+      if (json) visit(json, 0, seen);
+    });
+    return map;
+  }
+
+  function fbUrlsForIds(map, ids) {
+    const urls = [];
+    ids.forEach((id) => {
+      const bucket = map.get(String(id || "")) || [];
+      bucket.forEach((row) => {
+        if (!urls.includes(row.url)) urls.push(row.url);
+      });
+    });
+    return urls;
+  }
+
+  function fbArticleVideoIds(post) {
+    const ids = [];
+    const push = (value) => {
+      const id = fbVideoId(value);
+      if (id && !ids.includes(id)) ids.push(id);
+    };
+    $$("[data-video-id]", post).forEach((node) => push(node.getAttribute("data-video-id")));
+    $$("a[href]", post).forEach((a) => push(a.getAttribute("href")));
+    push(location.href);
+    return ids;
+  }
+
+  function fbCleanText(text) {
+    return String(text || "")
+      .replace(/(?:…|\.\.\.)\s*(?:展开|See more)\s*$/i, "")
+      .replace(/^\s*(?:展开|See more)\s*$/i, "")
+      .trim();
+  }
+
+  function fbTextBlocks(scope) {
+    const seen = new Set();
+    const out = [];
+    $$('[dir="auto"]', scope).forEach((el) => {
+      const text = fbCleanText(el.innerText || "");
+      if (!text || text.length < 2) return;
+      if (FB_NOISE.test(text) || FB_TEXT_NOISE.test(text)) return;
+      // 点赞数、评论数这类纯数字（12.9 万 / 1,642）不是正文
+      if (/^[\d\s.,]+$/.test(text) || /^[\d.,]+\s*[万亿KkMm]$/.test(text)) return;
+      if (seen.has(text)) return;
+      seen.add(text);
+      out.push(text);
+    });
+    // 同一个容器里，整段和它的分行常常各存一份；只留包含关系里最长的那份
+    return out.filter(
+      (text) => !out.some((other) => other.length > text.length && other.includes(text))
+    );
+  }
+
+  function fbAuthorOf(scope) {
+    const blocked = /^(视频|影音|Video|Videos|评论|Comments?|还没有任何评论哦|Reels?)$/i;
+    const heading = $$("h1, h2, h3", scope)
+      .map((el) => textOf(el))
+      .find((text) => text && text.length <= 80 && !blocked.test(text) && !FB_NOISE.test(text));
+    return heading || "";
+  }
+
+  function fbPublishedOf(scope, ids) {
+    for (const id of ids) {
+      const link = $$(`a[href*="${id}"]`, scope).find((a) =>
+        /(\d{1,2}月\d{1,2}日|\d{4}年|^\d{1,2}:\d{2}$|^[A-Z][a-z]{2,} \d{1,2})/.test(textOf(a))
+      );
+      if (link) return textOf(link).split("\n")[0];
+    }
+    return "";
+  }
 
   function fbFromMeta() {
     const title = meta("og:title");
@@ -1087,31 +1224,55 @@
     };
   }
 
-  async function collectFacebook() {
-    await waitFor(() => $('div[role="article"]') || meta("og:description"), 15000);
-    const arts = $$('div[role="article"]');
-    if (!arts.length) return fbFromMeta();
+  /** 页面是首页兜底（FB 没渲染出单条帖子）时，按请求的链接挑出正确的那条 */
+  function fbArticleMatches(article, requested) {
+    let target = null;
+    try {
+      target = new URL(String(requested || ""));
+    } catch (e) {
+      return false;
+    }
+    const targetPath = target.pathname.replace(/\/+$/, "");
+    const pathMatch = /\/(?:posts|videos|reel)\//i.test(targetPath);
+    const targetVideo = fbVideoId(target.href);
+    const targetStory = target.searchParams.get("story_fbid") || "";
+    const targetFbid = target.searchParams.get("fbid") || "";
+    return $$("a[href]", article).some((a) => {
+      let link = null;
+      try {
+        link = new URL(a.getAttribute("href"), location.origin);
+      } catch (e) {
+        return false;
+      }
+      if (link.protocol !== "https:" || !/(^|\.)facebook\.com$/i.test(link.hostname)) return false;
+      if (targetVideo && fbVideoId(link.href) === targetVideo) return true;
+      if (targetStory && link.searchParams.get("story_fbid") === targetStory) return true;
+      if (targetFbid && link.searchParams.get("fbid") === targetFbid) return true;
+      if (pathMatch && link.pathname.replace(/\/+$/, "") === targetPath) return true;
+      return false;
+    });
+  }
 
+  function collectFacebookArticle(arts, requested) {
+    const candidates = arts.filter((a) => $(FB_POST_LINK, a));
     const post =
-      arts.find((a) =>
-        $('a[href*="/posts/"], a[href*="story_fbid"], a[href*="/videos/"], a[href*="/photo"]', a)
-      ) || arts[0];
+      (requested ? arts.find((a) => fbArticleMatches(a, requested)) : null) ||
+      (candidates.length === 1 ? candidates[0] : null) ||
+      (requested ? (arts.length === 1 ? arts[0] : null) : candidates[0] || arts[0]);
+    if (!post) {
+      throw new Error("打开的不是这条帖子，可能已经删除，或者当前账号看不到");
+    }
 
     // 正文：优先 FB 自己的正文容器，其次取最长的一段 dir=auto
     let text = "";
     const msgBox = $('[data-ad-preview="message"], [data-ad-comet-preview="message"]', post);
     if (msgBox) {
-      text = $$('div[dir="auto"]', msgBox)
-        .map((el) => String(el.innerText || "").trim())
-        .filter((t) => t && !FB_NOISE.test(t))
-        .join("\n\n");
+      text = fbTextBlocks(msgBox).join("\n\n");
     }
     if (!text) {
-      const blocks = $$('div[dir="auto"]', post)
-        .map((el) => String(el.innerText || "").trim())
-        .filter((t) => t.length > 2 && !FB_NOISE.test(t));
+      const blocks = fbTextBlocks(post);
       blocks.sort((a, b) => b.length - a.length);
-      text = blocks[0] || meta("og:description") || "";
+      text = blocks[0] || fbCleanText(meta("og:description"));
     }
 
     const images = [];
@@ -1130,18 +1291,30 @@
       if (cover) images.push({ url: cover, w: 0, h: 0 });
     }
 
-    const videos = [];
+    // 视频：优先按帖子里的视频 id 到页面 JSON 里找直链；资源计时只在部分页面有
     const videoEl = $("video", post);
-    const perf = performance
-      .getEntriesByType("resource")
-      .map((e) => e.name)
-      .filter((n) => /\.mp4(\?|$)/i.test(n) && /fbcdn/i.test(n));
-    if (videoEl || perf.length) {
+    const ids = fbArticleVideoIds(post);
+    let videoUrls = fbUrlsForIds(fbVideoUrlMap(), ids);
+    if (!videoUrls.length) {
+      videoUrls = performance
+        .getEntriesByType("resource")
+        .map((e) => e.name)
+        .filter((n) => /\.mp4(\?|$)/i.test(n) && /fbcdn/i.test(n));
+    }
+    const videos = [];
+    if (videoUrls.length) {
       videos.push({
-        url: perf[0] || "",
+        url: videoUrls[0],
+        fallbacks: videoUrls.slice(1),
         kind: "video",
-        poster: videoEl ? abs(videoEl.getAttribute("poster")) : images[0] ? images[0].url : "",
-        note: perf.length ? "" : "视频地址需要登录后重新采集"
+        poster: videoEl ? abs(videoEl.getAttribute("poster")) : ""
+      });
+    } else if (videoEl) {
+      videos.push({
+        url: "",
+        kind: "video",
+        poster: abs(videoEl.getAttribute("poster")),
+        note: "没有拿到视频直链，可能需要登录后重新采集"
       });
     }
 
@@ -1159,12 +1332,120 @@
       title: text.split("\n")[0].slice(0, 100) || meta("og:title"),
       author,
       authorUrl: "",
-      publishedAt: textOf("a[aria-label][href*='/posts/'] span", post) || "",
+      publishedAt: fbPublishedOf(post, ids),
       text,
       markdown,
       videos,
       loggedOut: false
     };
+  }
+
+  /** 视频详情页（/reel/、/watch/?v=、/videos/）没有 role=article，直接从页面数据里取视频 */
+  async function collectFacebookVideoPage(main, id) {
+    const ids = id ? [id] : [];
+    const videoUrls =
+      (await waitFor(() => {
+        const urls = fbUrlsForIds(fbVideoUrlMap(), ids);
+        return urls.length ? urls : null;
+      }, 8000, 500)) || [];
+
+    const videosOnPage = $$("video", main);
+    if (!videosOnPage.length) videosOnPage.push(...$$("video", document));
+    const videoEl =
+      videosOnPage.find((v) => !v.paused && v.duration) ||
+      videosOnPage.sort(
+        (a, b) => (b.videoWidth || 0) * (b.videoHeight || 0) - (a.videoWidth || 0) * (a.videoHeight || 0)
+      )[0] ||
+      null;
+    const poster = videoEl ? abs(videoEl.getAttribute("poster")) : "";
+
+    // 视频先挂出来、正文后渲染；后台标签页里标题还可能被挂在 role=main 外面。
+    // 先在正文区找，找不到再放宽到整页，取前几段里最长的一段。
+    const blocks =
+      (await waitFor(() => {
+        const inMain = fbTextBlocks(main);
+        if (inMain.some((t) => t.length >= 10)) return inMain;
+        const wide = fbTextBlocks(document);
+        return wide.some((t) => t.length >= 10) ? wide : null;
+      }, 5000, 300)) || fbTextBlocks(main);
+    const head = blocks.slice(0, 10);
+    head.sort((a, b) => b.length - a.length);
+    const text = head[0] || fbCleanText(meta("og:description"));
+    const author = fbAuthorOf(document) || fbAuthorOf(main) || meta("og:title");
+    const images = poster ? [{ url: poster, w: 0, h: 0 }] : [];
+
+    const videos = [];
+    if (videoUrls.length) {
+      videos.push({
+        url: videoUrls[0],
+        fallbacks: videoUrls.slice(1),
+        kind: "video",
+        poster
+      });
+    } else if (videoEl) {
+      videos.push({
+        url: "",
+        kind: "video",
+        poster,
+        note: "没有拿到视频直链，可能需要登录后重新采集"
+      });
+    }
+
+    const markdown = cleanMarkdown(
+      [escapeLeadingHash(text), images.map((img) => `![](${img.url})`).join("\n\n")].filter(Boolean).join("\n\n")
+    );
+
+    return {
+      kind: "video",
+      title: text.split("\n")[0].slice(0, 100) || meta("og:title"),
+      author,
+      authorUrl: "",
+      publishedAt: fbPublishedOf(main, ids),
+      text,
+      markdown,
+      videos,
+      loggedOut: false
+    };
+  }
+
+  function fbVideoDetailPage() {
+    const id = fbVideoId(location.href);
+    if (!id) return "";
+    const path = location.pathname;
+    if (
+      /^\/reel\//i.test(path) ||
+      /^\/watch\/?$/i.test(path) ||
+      /^\/videos\//i.test(path) ||
+      /^\/[^/]+\/videos\//i.test(path) ||
+      /^\/video\.php$/i.test(path)
+    ) {
+      return id;
+    }
+    return "";
+  }
+
+  async function collectFacebook(requested) {
+    const detailId = fbVideoDetailPage();
+    await waitFor(() => {
+      if (detailId && $('[role="main"] video')) return true;
+      const arts = $$('div[role="article"]');
+      if (
+        arts.some(
+          (a) => $(FB_POST_LINK, a) || a.querySelector("video") || (a.innerText || "").trim().length > 10
+        )
+      ) {
+        return true;
+      }
+      return !arts.length && ($('[role="main"] video') || meta("og:description") || fbVideoId(location.href));
+    }, 15000);
+
+    const main = $('[role="main"]') || document.body;
+    if (detailId || (!$$('div[role="article"]').length && ($("video", main) || fbVideoId(location.href)))) {
+      return collectFacebookVideoPage(main, detailId || fbVideoId(location.href));
+    }
+    const arts = $$('div[role="article"]');
+    if (arts.length) return collectFacebookArticle(arts, requested);
+    return fbFromMeta();
   }
 
   /* ------------------------------------------------------------------ */
@@ -1971,18 +2252,19 @@
   }
 
   function douyinVideoCandidates(detail) {
+    // 和后台 shared/collect-core.js 的 MAX_VIDEO_BYTES 保持一致
+    const SIZE_CAP = 80 * 1024 * 1024;
     const out = [];
+    const seen = new Set();
     const addAddress = (address) => {
+      const size = Number(address?.data_size) || 0;
       const urls = Array.isArray(address?.url_list) ? address.url_list : [];
       urls.forEach((value) => {
         const url = douyinCleanVideoUrl(value);
-        if (
-          /^https?:\/\//i.test(url) &&
-          !/\.mp3(?:[?#]|$)|ies-music/i.test(url) &&
-          !out.includes(url)
-        ) {
-          out.push(url);
-        }
+        if (!/^https?:\/\//i.test(url) || /\.mp3(?:[?#]|$)|ies-music/i.test(url)) return;
+        if (seen.has(url)) return;
+        seen.add(url);
+        out.push({ url, size });
       });
     };
     const renditions = Array.isArray(detail?.video?.bit_rate) ? [...detail.video.bit_rate] : [];
@@ -1992,7 +2274,12 @@
     addAddress(detail?.video?.play_addr);
     addAddress(detail?.video?.play_addr_h264);
     addAddress(detail?.video?.download_addr);
-    return out;
+    // 先试「不超过上限的最高清晰度」，再试大小未知的，超大的放最后兜底；
+    // 长视频的最高档动辄几百 MB，直接放最前面会白白试一遍再失败
+    const fit = out.filter((item) => item.size && item.size <= SIZE_CAP);
+    const unknown = out.filter((item) => !item.size);
+    const tooBig = out.filter((item) => item.size > SIZE_CAP);
+    return [...fit, ...unknown, ...tooBig].map((item) => item.url);
   }
 
   function douyinBestImage(imageData) {

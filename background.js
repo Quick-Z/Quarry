@@ -128,6 +128,7 @@ function updateJob(entry, patch) {
   Object.assign(entry.job, patch, { updatedAt: Date.now() });
   latestJob = entry.job;
   scheduleJobFlush();
+  sendInlineProgress(entry);
 }
 
 function startTimers() {
@@ -152,6 +153,23 @@ function sendInlineResult(entry, result) {
       type: "quarry:inline-result",
       id: entry.job.id,
       ...result
+    })
+    .catch(() => {});
+}
+
+/** 把进度回传给页面里的按钮；节流到 200ms，避免消息太密 */
+function sendInlineProgress(entry, force = false) {
+  if (!entry || entry.inlineTabId == null) return;
+  const now = Date.now();
+  if (!force && entry.progressSentAt && now - entry.progressSentAt < 200) return;
+  entry.progressSentAt = now;
+  chrome.tabs
+    .sendMessage(entry.inlineTabId, {
+      type: "quarry:inline-progress",
+      id: entry.job.id,
+      status: entry.job.status,
+      ratio: Number(entry.job.ratio) || 0,
+      label: entry.job.label || ""
     })
     .catch(() => {});
 }
@@ -220,6 +238,7 @@ function beginEntry(entry) {
   activeDownload = entry;
   latestJob = job;
   flushJob();
+  sendInlineProgress(entry, true);
   startTimers();
 
   runDownload(entry)
@@ -733,9 +752,15 @@ function postMarkdown(record, imageFiles, videoFiles, failed, failedMedia) {
   if (failed > 0) sections.push(`> ${failed} 个媒体文件没有下载成功。`);
   if (failedMedia.length) {
     sections.push(
-      ["## 未下载的媒体", ...failedMedia.map((item) => `- ${item.kind === "video" ? "视频" : "图片"}：${item.url}`)].join(
-        "\n"
-      )
+      [
+        "## 未下载的媒体",
+        ...failedMedia.map(
+          (item) =>
+            `- ${item.kind === "video" ? "视频" : "图片"}：${item.url}${
+              item.error ? `（${item.error}）` : ""
+            }`
+        )
+      ].join("\n")
     );
   }
   if (record.notes && record.notes.length) {
@@ -853,7 +878,7 @@ async function runDownload(entry) {
         if (signal.aborted) throw abortError();
         if (e && e.aborted) throw e;
         failed += 1;
-        failedMedia.push({ kind: "image", url: raw });
+        failedMedia.push({ kind: "image", url: raw, error: String((e && e.message) || e) });
       }
       updateJob(entry, {
         imageCount: imageFiles.length,
@@ -882,13 +907,15 @@ async function runDownload(entry) {
           cache: "no-store",
           onBytes: (bytes, total) => {
             const now = Date.now();
-            if (now - lastTick < 1000) return;
+            if (now - lastTick < 500) return;
             lastTick = now;
             const mb = (value) => (value / 1048576).toFixed(1) + "MB";
             const amount = total ? `${mb(bytes)} / ${mb(total)}` : mb(bytes);
+            // 按已下载字节推进进度条；不知道总大小时停在半程
+            const fraction = total ? Math.max(0, Math.min(1, bytes / total)) : 0.5;
             updateJob(entry, {
               label: `下载视频 ${i + 1} / ${videos.length} · ${amount}`,
-              ratio: 0.66 + 0.22 * ((i + 0.5) / Math.max(1, videos.length))
+              ratio: 0.66 + 0.22 * ((i + fraction) / Math.max(1, videos.length))
             });
           }
         });
@@ -899,7 +926,7 @@ async function runDownload(entry) {
         if (signal.aborted) throw abortError();
         if (e && e.aborted) throw e;
         failed += 1;
-        failedMedia.push({ kind: "video", url: raw });
+        failedMedia.push({ kind: "video", url: raw, error: String((e && e.message) || e) });
       }
       updateJob(entry, {
         videoCount: videoFiles.length,
