@@ -1,0 +1,2600 @@
+/**
+ * Quarry — 采集器（页面主世界）
+ *
+ * 只有一件事：把当前页面读成一份「标题 + 正文 + 图片 + 视频」的结构化数据。
+ * 跑在 MAIN world，所以能读到小红书 / 公众号页面自己的全局数据；
+ * 结果通过 window.postMessage 交给隔离世界的 collect-bridge.js，再由它送回扩展。
+ *
+ * 不写任何东西回页面，不点关注、不点赞；只有 Instagram 多图会点「下一张」把图翻完。
+ */
+(() => {
+  const VERSION = 12;
+  // S5 / S6：版本号和 teardown 不再挂在 window 上（页面可写、可零成本识别），也不再替换全局 postMessage。
+  // 改成私有探测事件：已有实例在捕获阶段回 { version, teardown } 并拦下事件。
+  // 版本一样或更新就跳过；旧的先摘掉监听再装新的，老标签页不用刷新也能用上新采集器（后台按版本号补注入）。
+  const PROBE_EVENT = "quarry:collector-probe";
+  const ARM_EVENT = "quarry:collector-arm";
+  {
+    const probe = {};
+    try {
+      window.dispatchEvent(new CustomEvent(PROBE_EVENT, { detail: probe }));
+    } catch (e) {
+      /* ignore */
+    }
+    if ((Number(probe.version) || 0) >= VERSION) return;
+    if (typeof probe.teardown === "function") {
+      try {
+        probe.teardown();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+  // ≤6 的旧实例把版本号和 teardown 挂在 window 上：摘掉它的监听，顺手把全局标记清掉。
+  // 它们换掉的 window.postMessage 包装没法还原（原生函数没留下），所以本版的来源字符串都换了新名字，
+  // 包装只拦旧名字，拦不到新消息；旧实例也收不到新请求。页面刷新后包装自然消失。
+  if (typeof window.__quarryCollectorTeardown === "function") {
+    try {
+      window.__quarryCollectorTeardown();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  try {
+    delete window.__quarryCollectorTeardown;
+    delete window.__quarryCollectorVersion;
+  } catch (e) {
+    /* ignore */
+  }
+
+  // S5：和 collect-bridge.js 的 BRIDGE_PROTOCOL 4 配套。请求带后台「上膛」时给的一次性 req 密钥，
+  // 回包带 reply 密钥（见 shared/msg-guard.js）
+  const SRC_IN = "quarry-collect-req";
+  const SRC_OUT = "quarry-collect-result";
+
+  /* ------------------------------------------------------------------ */
+  /* 消息                                                                */
+  /* ------------------------------------------------------------------ */
+
+  let inFlight = null;
+  // 后台最近一次上膛给的密钥；req 用一次就作废
+  let armed = null;
+  // 先拿住当前的 postMessage：之后页面再改写它也截不到回包
+  const postToWindow = window.postMessage.bind(window);
+
+  function onProbe(ev) {
+    ev.stopImmediatePropagation();
+    const d = ev.detail;
+    if (d && typeof d === "object") {
+      d.version = VERSION;
+      d.teardown = teardown;
+    }
+  }
+
+  function onArm(ev) {
+    ev.stopImmediatePropagation();
+    const d = ev.detail;
+    if (!d || typeof d !== "object") return;
+    const req = typeof d.req === "string" ? d.req : "";
+    const replyKey = typeof d.reply === "string" ? d.reply : "";
+    d.req = "";
+    d.reply = "";
+    d.version = VERSION;
+    if (req.length < 16 || replyKey.length < 16) return;
+    armed = { req, reply: replyKey };
+    d.ok = true;
+  }
+
+  function onPageMessage(ev) {
+    if (ev.source !== window || ev.origin !== location.origin) return;
+    const data = ev.data;
+    if (!data || data.source !== SRC_IN || !data.id) return;
+    // 密钥对不上（还没上膛 / 页面伪造）：回一个不带密钥的 unarmed，bridge 让后台重新上膛再发
+    if (!armed || typeof data.key !== "string" || data.key !== armed.req) {
+      postToWindow({ source: SRC_OUT, id: data.id, unarmed: true }, "*");
+      return;
+    }
+    const replyKey = armed.reply;
+    armed = null;
+
+    if (data.type === "collect") {
+      // 扩展那边可能因为页面跳转重发同一条请求，这里只跑一次；每条请求用自己的密钥回
+      if (!inFlight) {
+        inFlight = collectSafely(data.url).finally(() => {
+          inFlight = null;
+        });
+      }
+      inFlight.then((result) => reply(data.id, replyKey, result));
+    }
+  }
+
+  function teardown() {
+    window.removeEventListener("message", onPageMessage);
+    window.removeEventListener(PROBE_EVENT, onProbe, true);
+    window.removeEventListener(ARM_EVENT, onArm, true);
+  }
+
+  window.addEventListener(PROBE_EVENT, onProbe, true);
+  window.addEventListener(ARM_EVENT, onArm, true);
+  window.addEventListener("message", onPageMessage);
+
+  function reply(id, key, result) {
+    try {
+      postToWindow({ source: SRC_OUT, id, key, result, version: VERSION }, "*");
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  async function collectSafely(url) {
+    try {
+      const platform = detectPlatform(url || location.href);
+      const data = await withTimeout(runCollector(platform, url || location.href), 60000);
+      return normalize(data, platform, url || location.href);
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e), platform: detectPlatform(location.href) };
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 工具                                                                */
+  /* ------------------------------------------------------------------ */
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function withTimeout(promise, ms) {
+    return Promise.race([
+      promise,
+      sleep(ms).then(() => {
+        throw new Error("页面读取超时");
+      })
+    ]);
+  }
+
+  async function waitFor(fn, timeout = 10000, step = 250) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      try {
+        const hit = fn();
+        if (hit) return hit;
+      } catch (e) {
+        /* ignore */
+      }
+      await sleep(step);
+    }
+    return null;
+  }
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+  function textOf(sel, root = document) {
+    const el = typeof sel === "string" ? $(sel, root) : sel;
+    return el ? String(el.innerText || el.textContent || "").replace(/\u00a0/g, " ").trim() : "";
+  }
+
+  function meta(prop) {
+    const el =
+      document.querySelector(`meta[property="${prop}"]`) ||
+      document.querySelector(`meta[name="${prop}"]`) ||
+      document.querySelector(`meta[itemprop="${prop}"]`);
+    return el ? String(el.getAttribute("content") || "").trim() : "";
+  }
+
+  function abs(url) {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    if (/^(data:|blob:|javascript:)/i.test(raw)) return "";
+    try {
+      const u = new URL(raw, location.href);
+      // 老页面里常给 http 的图，扩展只申请了 https 权限，这里统一升级
+      if (
+        u.protocol === "http:" &&
+        /(^|\.)(qpic\.cn|xhscdn\.com|twimg\.com|fbcdn\.net|cdninstagram\.com|pinimg\.com|ytimg\.com|tiktokcdn\.com|tiktokcdn-us\.com|tiktokv\.com|ibytedtos\.com|douyinvod\.com|douyinpic\.com|douyinstatic\.com|byteimg\.com|douyinvod\.com|kwaicdn\.com|ksyun\.com|bilivideo\.com|bilivideo\.cn|hdslb\.com|biliimg\.com)$/i.test(
+          u.hostname
+        )
+      ) {
+        u.protocol = "https:";
+      }
+      return u.href;
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function hostOf(url) {
+    try {
+      return new URL(url).hostname.toLowerCase();
+    } catch (e) {
+      return "";
+    }
+  }
+
+  const AVATAR_HINT = /avatar|head_img|profile|t39\.3042|t51\.2885-19|emotion|emoji|qrcode|qr_code|icon/i;
+
+  function isJunkImage(url, width) {
+    if (!url) return true;
+    if (/^data:image\/(gif|svg)/i.test(url)) return true;
+    if (/\.svg(\?|$)/i.test(url)) return true;
+    if (AVATAR_HINT.test(url)) return true;
+    if (width && width < 120) return true;
+    return false;
+  }
+
+  function decodeText(value) {
+    return String(value || "")
+      .replace(/\\u0026/gi, "&")
+      .replace(/\\\//g, "/")
+      .replace(/&amp;/gi, "&")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">");
+  }
+
+  function parseJson(text) {
+    try {
+      const raw = String(text || "").trim();
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function jsonFromScript(idOrMatcher) {
+    const scripts = $$("script");
+    const script =
+      typeof idOrMatcher === "string"
+        ? document.getElementById(idOrMatcher) ||
+          scripts.find((node) => node.id === idOrMatcher)
+        : scripts.find((node) => idOrMatcher.test(node.textContent || ""));
+    if (!script) return null;
+    const text = script.textContent || "";
+    const decoded = script.id === "RENDER_DATA" ? (() => {
+      try {
+        return decodeURIComponent(text);
+      } catch (e) {
+        return text;
+      }
+    })() : text;
+    return parseJson(decoded);
+  }
+
+  function jsonFromAssignment(name) {
+    const direct = window[name];
+    if (direct && typeof direct === "object") return direct;
+    for (const script of $$("script")) {
+      const text = script.textContent || "";
+      const index = text.indexOf(name);
+      if (index < 0) continue;
+      const eq = text.indexOf("=", index + name.length);
+      if (eq < 0) continue;
+      let body = text.slice(eq + 1).trim();
+      const end = body.search(/;\s*(?:\(function|<\/script>|$)/);
+      if (end >= 0) body = body.slice(0, end);
+      body = body.replace(/;\s*$/, "").trim();
+      const data = parseJson(body);
+      if (data) return data;
+    }
+    return null;
+  }
+
+  function deepFind(root, predicate, maxDepth = 18) {
+    if (!root || typeof root !== "object") return null;
+    const stack = [{ value: root, depth: 0 }];
+    const seen = new WeakSet();
+    let visited = 0;
+    while (stack.length && visited < 50000) {
+      const row = stack.pop();
+      const value = row && row.value;
+      const depth = row ? row.depth : 0;
+      if (!value || typeof value !== "object" || seen.has(value) || depth > maxDepth) continue;
+      seen.add(value);
+      visited += 1;
+      try {
+        if (predicate(value)) return value;
+      } catch (e) {
+        /* ignore one malformed branch */
+      }
+      if (Array.isArray(value)) {
+        for (let i = value.length - 1; i >= 0; i -= 1) {
+          if (value[i] && typeof value[i] === "object") stack.push({ value: value[i], depth: depth + 1 });
+        }
+      } else {
+        const keys = Object.keys(value);
+        for (let i = keys.length - 1; i >= 0; i -= 1) {
+          const child = value[keys[i]];
+          if (child && typeof child === "object") stack.push({ value: child, depth: depth + 1 });
+        }
+      }
+    }
+    return null;
+  }
+
+  function collectUrls(value, accept, out = [], depth = 0, seen = new WeakSet()) {
+    if (!value || depth > 12) return out;
+    if (typeof value === "string") {
+      const url = decodeText(value);
+      if (/^https?:\/\//i.test(url) && accept(url) && !out.includes(url)) out.push(url);
+      return out;
+    }
+    if (typeof value !== "object" || seen.has(value)) return out;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      value.forEach((child) => collectUrls(child, accept, out, depth + 1, seen));
+      return out;
+    }
+    Object.values(value).forEach((child) => collectUrls(child, accept, out, depth + 1, seen));
+    return out;
+  }
+
+  function isoTime(value) {
+    if (value == null || value === "") return "";
+    if (typeof value === "number" || /^\d{10,13}$/.test(String(value))) {
+      const number = Number(value);
+      if (!Number.isFinite(number)) return "";
+      const ms = String(Math.trunc(number)).length > 10 ? number : number * 1000;
+      const date = new Date(ms);
+      return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+    }
+    const date = new Date(String(value));
+    return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
+  }
+
+  function pickText(...values) {
+    for (const value of values) {
+      const text = String(value || "").trim();
+      if (text) return text;
+    }
+    return "";
+  }
+
+  function dedupeUrls(values) {
+    return [...new Set((values || []).map(decodeText).filter((url) => /^https?:\/\//i.test(url)))];
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Markdown                                                            */
+  /* ------------------------------------------------------------------ */
+
+  const BLOCK = new Set([
+    "ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DIV", "DL", "DD", "DT", "FIELDSET",
+    "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6",
+    "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "TABLE", "UL"
+  ]);
+
+  function escapeMd(text) {
+    return String(text || "")
+      .replace(/\u200b/g, "")
+      .replace(/\\/g, "\\\\")
+      .replace(/([`*_[\]])/g, "\\$1");
+  }
+
+  function imageSrc(img) {
+    const raw =
+      img.getAttribute("data-src") ||
+      img.getAttribute("data-original") ||
+      img.getAttribute("data-lazy-src") ||
+      img.getAttribute("data-actualsrc") ||
+      img.currentSrc ||
+      img.getAttribute("src") ||
+      "";
+    return abs(raw);
+  }
+
+  function inlineMd(node) {
+    let out = "";
+    node.childNodes.forEach((n) => {
+      if (n.nodeType === 3) {
+        out += escapeMd(String(n.nodeValue || "").replace(/\s+/g, " "));
+        return;
+      }
+      if (n.nodeType !== 1) return;
+      const tag = n.tagName;
+      if (tag === "BR") {
+        out += "  \n";
+        return;
+      }
+      if (tag === "IMG") {
+        const src = imageSrc(n);
+        if (!src) return;
+        const alt = String(n.getAttribute("alt") || "").replace(/[\]\n]/g, " ").trim();
+        out += `![${alt}](${src})`;
+        return;
+      }
+      if (tag === "STRONG" || tag === "B") {
+        const t = inlineMd(n).trim();
+        if (t) out += `**${t}**`;
+        return;
+      }
+      if (tag === "EM" || tag === "I") {
+        const t = inlineMd(n).trim();
+        if (t) out += `*${t}*`;
+        return;
+      }
+      if (tag === "CODE") {
+        out += "`" + String(n.textContent || "").replace(/`/g, "'") + "`";
+        return;
+      }
+      if (tag === "A") {
+        const href = abs(n.getAttribute("href"));
+        const t = inlineMd(n).trim();
+        if (!t) return;
+        out += href && !href.startsWith(location.origin) ? `[${t}](${href})` : t;
+        return;
+      }
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "IFRAME" || tag === "SVG") return;
+      if (BLOCK.has(tag)) {
+        const inner = blockMd(n);
+        if (inner) out += `\n\n${inner}\n\n`;
+        return;
+      }
+      out += inlineMd(n);
+    });
+    return out;
+  }
+
+  function blockMd(el) {
+    const tag = el.tagName;
+    if (/^H[1-6]$/.test(tag)) {
+      const t = inlineMd(el).trim();
+      return t ? `${"#".repeat(Number(tag[1]))} ${t}` : "";
+    }
+    if (tag === "P") return inlineMd(el).trim();
+    if (tag === "HR") return "---";
+    if (tag === "PRE") {
+      const code = String(el.textContent || "").replace(/\n+$/, "");
+      return code ? "```\n" + code + "\n```" : "";
+    }
+    if (tag === "BLOCKQUOTE") {
+      const inner = inlineMd(el).trim();
+      return inner ? inner.split("\n").map((l) => (l ? `> ${l}` : ">")).join("\n") : "";
+    }
+    if (tag === "UL" || tag === "OL") {
+      const items = [...el.children].filter((c) => c.tagName === "LI");
+      return items
+        .map((li, i) => {
+          const bullet = tag === "OL" ? `${i + 1}. ` : "- ";
+          const body = inlineMd(li)
+            .trim()
+            .replace(/\n{3,}/g, "\n\n");
+          return bullet + body.replace(/\n/g, "\n  ");
+        })
+        .join("\n");
+    }
+    if (tag === "TABLE") {
+      const rows = $$("tr", el).map((tr) =>
+        $$("th,td", tr).map((cell) => inlineMd(cell).replace(/\n+/g, " ").trim())
+      );
+      if (!rows.length) return "";
+      const width = Math.max(...rows.map((r) => r.length));
+      const line = (cells) => `| ${cells.concat(Array(width - cells.length).fill("")).join(" | ")} |`;
+      return [line(rows[0]), `| ${Array(width).fill("---").join(" | ")} |`, ...rows.slice(1).map(line)].join("\n");
+    }
+    return inlineMd(el).trim();
+  }
+
+  function cleanMarkdown(md) {
+    return String(md || "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\u00a0/g, " ")
+      .replace(/[ \t]+$/gm, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  function textFromMarkdown(md) {
+    return String(md || "")
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[#>*_`~\-]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function mdImages(md) {
+    const out = [];
+    const seen = new Set();
+    const re = /!\[([^\]]*)\]\((https?:[^)\s]+)\)/g;
+    let m;
+    while ((m = re.exec(md))) {
+      const url = m[2];
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      out.push({ url, alt: m[1] || "" });
+    }
+    return out;
+  }
+
+  function imagesToMarkdown(images) {
+    return images.map((img) => `![](${img.url})`).join("\n\n");
+  }
+
+  /** 小红书 / X 的正文常以 #话题 开头，转 Markdown 时别让它变成标题 */
+  function escapeLeadingHash(text) {
+    return String(text || "").replace(/^(\s*)#/gm, "$1\\#");
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 平台判断                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function detectPlatform(url) {
+    const host = hostOf(url || location.href);
+    if (!host) return "generic";
+    if (host === "mp.weixin.qq.com") return "wechat";
+    if (host.endsWith("xiaohongshu.com") || host.endsWith("xhslink.com")) return "xhs";
+    if (host.endsWith("instagram.com")) return "instagram";
+    if (host === "x.com" || host.endsWith("twitter.com")) return "x";
+    if (host.endsWith("facebook.com")) return "facebook";
+    if (host === "pinterest.com" || host.endsWith(".pinterest.com") || host === "pin.it" || host === "www.pin.it") return "pinterest";
+    if (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be" || host.endsWith("youtube-nocookie.com")) return "youtube";
+    if (host === "tiktok.com" || host.endsWith(".tiktok.com")) return "tiktok";
+    if (host === "douyin.com" || host.endsWith(".douyin.com") || host.endsWith("iesdouyin.com")) return "douyin";
+    if (
+      host === "kuaishou.com" ||
+      host.endsWith(".kuaishou.com") ||
+      host.endsWith("chenzhongtech.com") ||
+      host.endsWith("gifshow.com")
+    ) return "kuaishou";
+    if (host === "bilibili.com" || host.endsWith(".bilibili.com") || host === "b23.tv") return "bilibili";
+    return "generic";
+  }
+
+  function runCollector(platform, url) {
+    switch (platform) {
+      case "wechat":
+        return collectWechat();
+      case "xhs":
+        return collectXhs();
+      case "instagram":
+        return collectInstagram();
+      case "x":
+        return collectX();
+      case "facebook":
+        return collectFacebook();
+      case "pinterest":
+        return collectPinterest();
+      case "youtube":
+        return collectYoutube();
+      case "tiktok":
+        return collectTiktok();
+      case "douyin":
+        return collectDouyin();
+      case "kuaishou":
+        return collectKuaishou();
+      case "bilibili":
+        return collectBilibili();
+      default:
+        return collectGeneric();
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 公众号                                                              */
+  /* ------------------------------------------------------------------ */
+
+  async function collectWechat() {
+    await waitFor(() => $("#js_content") || window.cgiDataNew || $("#activity-name"), 12000);
+
+    const cgi = window.cgiDataNew || {};
+    const content = $("#js_content");
+    const gallery = !!(
+      (content && content.querySelector(".image_content, #js_image_content")) ||
+      document.body.classList.contains("page_share_img")
+    );
+
+    const title =
+      textOf("#activity-name") ||
+      textOf(".rich_media_title") ||
+      textOf("#js_image_content .rich_media_title") ||
+      cgi.title ||
+      meta("og:title") ||
+      document.title;
+
+    const author = textOf("#js_name") || textOf(".profile_nickname") || cgi.nick_name || meta("author");
+    const published = cgi.create_time || textOf("#publish_time") || "";
+    const desc = String(cgi.desc || "").trim();
+
+    let markdown = "";
+    let images = [];
+
+    if (gallery) {
+      const pics = Array.isArray(cgi.picture_page_info_list) ? cgi.picture_page_info_list : [];
+      images = pics
+        .map((p) => ({ url: abs(p && p.cdn_url), w: p && p.width, h: p && p.height }))
+        .filter((p) => p.url);
+      if (!images.length && content) {
+        images = $$("img", content)
+          .map((img) => ({ url: imageSrc(img), w: img.naturalWidth }))
+          .filter((p) => p.url && !isJunkImage(p.url, p.w));
+      }
+      // 图文可能同一张图既有原图又有水印图，按去掉参数后的路径去重
+      const seen = new Set();
+      images = images.filter((p) => {
+        const key = p.url.split("?")[0];
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      const body = cleanMarkdown(desc || "");
+      markdown = cleanMarkdown([body, imagesToMarkdown(images)].filter(Boolean).join("\n\n"));
+    } else if (content) {
+      markdown = cleanMarkdown(blockMd(content));
+      if (!markdown) markdown = cleanMarkdown(inlineMd(content));
+      if (!markdown) {
+        images = $$("img", content)
+          .map((img) => ({ url: imageSrc(img), w: img.naturalWidth }))
+          .filter((p) => p.url && !isJunkImage(p.url, p.w));
+        markdown = imagesToMarkdown(images);
+      }
+    }
+
+    const videos = [];
+    if (content) {
+      $$("iframe", content).forEach((f) => {
+        const src = abs(f.getAttribute("src") || f.getAttribute("data-src"));
+        const mpvid = f.getAttribute("data-mpvid") || "";
+        if (src && (/video|mpvideo/i.test(src) || /video_iframe/i.test(f.className))) {
+          videos.push({ url: src, kind: "embed", id: mpvid, poster: "" });
+        }
+      });
+      $$("video", content).forEach((v) => {
+        const src = abs(v.currentSrc || v.getAttribute("src"));
+        if (src) videos.push({ url: src, kind: "video", poster: abs(v.getAttribute("poster")) });
+      });
+    }
+
+    return {
+      kind: gallery ? "gallery" : "article",
+      title,
+      author,
+      authorUrl: "",
+      publishedAt: published,
+      text: gallery ? desc || "" : textFromMarkdown(markdown),
+      markdown,
+      videos,
+      extras: gallery ? { imageCount: images.length } : {}
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 小红书                                                              */
+  /* ------------------------------------------------------------------ */
+
+  function xhsNoteId() {
+    const m = location.pathname.match(/\/(?:explore|discovery\/item)\/([0-9a-z]+)/i);
+    return m ? m[1] : "";
+  }
+
+  function xhsState() {
+    const state = window.__INITIAL_STATE__;
+    const note = state && state.note;
+    const map = (note && note.noteDetailMap) || {};
+    const id = xhsNoteId();
+    if (id && map[id] && map[id].note) return map[id].note;
+    const current = note && note.currentNoteId;
+    if (current && map[current] && map[current].note) return map[current].note;
+    for (const key of Object.keys(map)) {
+      if (map[key] && map[key].note && map[key].note.noteId) return map[key].note;
+    }
+    return null;
+  }
+
+  function xhsVideoUrl(note) {
+    const video = note && note.video;
+    if (!video) return { url: "", poster: "" };
+    const found = [];
+    const walk = (node, depth) => {
+      if (!node || depth > 6) return;
+      if (Array.isArray(node)) {
+        node.forEach((n) => walk(n, depth + 1));
+        return;
+      }
+      if (typeof node !== "object") return;
+      if (typeof node.masterUrl === "string" && /^https?:/.test(node.masterUrl)) {
+        found.push({ url: node.masterUrl, w: node.width || 0, h: node.height || 0 });
+      }
+      Object.keys(node).forEach((k) => {
+        if (k === "masterUrl") return;
+        walk(node[k], depth + 1);
+      });
+    };
+    walk(video.media || video, 0);
+    found.sort((a, b) => (b.w || 0) - (a.w || 0));
+    const best = found[0];
+    const poster = abs(
+      (video.image && (video.image.firstFrame || video.image.thumbnail)) ||
+        (note.imageList && note.imageList[0] && note.imageList[0].urlDefault) ||
+        ""
+    );
+    return { url: best ? best.url : "", poster };
+  }
+
+  async function collectXhs() {
+    await waitFor(() => xhsState() || $("#detail-title") || $("#detail-desc"), 15000);
+
+    const note = xhsState();
+    if (note) {
+      const images = (note.imageList || [])
+        .map((img) => ({
+          url: abs(img.urlDefault || img.urlPre || (img.infoList && img.infoList[0] && img.infoList[0].url) || ""),
+          w: img.width,
+          h: img.height
+        }))
+        .filter((img) => img.url);
+      const body = String(note.desc || "").trim();
+      const bodyMd = escapeLeadingHash(body);
+      const title = String(note.title || "").trim();
+      const video = xhsVideoUrl(note);
+      const markdown = cleanMarkdown([bodyMd, imagesToMarkdown(images)].filter(Boolean).join("\n\n"));
+      return {
+        kind: note.type === "video" ? "video" : "gallery",
+        title: title || body.slice(0, 40),
+        author: (note.user && note.user.nickname) || "",
+        authorUrl: note.user && note.user.userId ? `https://www.xiaohongshu.com/user/profile/${note.user.userId}` : "",
+        publishedAt: note.time ? new Date(note.time).toISOString() : "",
+        text: body,
+        markdown,
+        videos: video.url ? [{ url: video.url, kind: "video", poster: video.poster, title }] : [],
+        extras: { ipLocation: note.ipLocation || "" }
+      };
+    }
+
+    // 页面结构变了就退回 DOM
+    const title = textOf("#detail-title") || meta("og:title");
+    const desc = textOf("#detail-desc") || meta("description");
+    const images = $$(".swiper-slide img, .note-slider img, .media-container img")
+      .map((img) => ({ url: imageSrc(img), w: img.naturalWidth }))
+      .filter((img) => img.url && !isJunkImage(img.url, img.w));
+    const markdown = cleanMarkdown([desc, imagesToMarkdown(images)].filter(Boolean).join("\n\n"));
+    return {
+      kind: $("video") ? "video" : "gallery",
+      title,
+      author: textOf(".author-wrapper .username") || textOf(".username"),
+      authorUrl: "",
+      publishedAt: textOf(".bottom-container .date"),
+      text: desc,
+      markdown,
+      videos: []
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Instagram                                                           */
+  /* ------------------------------------------------------------------ */
+
+  function igBest(src) {
+    const url = abs(src);
+    if (!url) return "";
+    // scontent 的参数是签名绑死的，改一个字节就 403，所以这里原样返回，
+    // 真正的原图得从页面内嵌 JSON 里拿（见下面的 igPostJson）。
+    return url;
+  }
+
+  /** 从候选里挑最好的：优先「没被裁过」的，再比面积 */
+  function igCandidatesPick(cands) {
+    let best = null;
+    let bestScore = -1;
+    for (const c of cands || []) {
+      if (!c || !c.url) continue;
+      // stp=c288.0.864.864a_dst-jpg_e35_s640x640_tt6 —— c…a 这一段是从原图上裁出来的方块
+      const cropped = /stp=[^&]*[_-]c\d+\.\d+\.\d+\.\d+a/.test(c.url);
+      const score = (cropped ? 0 : 1e12) + (c.width || 0) * (c.height || 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Instagram 的图片直链在 DOM 里是「裁切 + 缩到 640」的版本，
+   * 原图只在页面内嵌的 application/json 里（image_versions2.candidates）。
+   * 按帖子 shortcode 定位到这一条，别捞到下面推荐流里的别的帖子。
+   */
+  function igPostJson() {
+    const code = (location.pathname.match(/\/(?:p|reel|tv)\/([A-Za-z0-9_-]+)/) || [])[1] || "";
+    const scripts = $$('script[type="application/json"]').filter((s) => /image_versions2/.test(s.textContent || ""));
+    if (!scripts.length) return null;
+
+    let hit = null;
+    const visit = (node, depth) => {
+      if (hit || !node || typeof node !== "object" || depth > 80) return;
+      if (Array.isArray(node)) {
+        node.forEach((v) => visit(v, depth + 1));
+        return;
+      }
+      if (node.image_versions2 && Array.isArray(node.image_versions2.candidates)) {
+        if (!code || node.code === code || node.shortcode === code) {
+          hit = node;
+          return;
+        }
+      }
+      Object.keys(node).forEach((k) => visit(node[k], depth + 1));
+    };
+
+    for (const s of scripts) {
+      try {
+        visit(JSON.parse(s.textContent || ""), 0);
+      } catch (e) {
+        /* 不是纯 JSON 的脚本跳过 */
+      }
+      if (hit) break;
+    }
+    return hit;
+  }
+
+  function igFromPostJson() {
+    const media = igPostJson();
+    if (!media) return null;
+
+    const slides =
+      Array.isArray(media.carousel_media) && media.carousel_media.length ? media.carousel_media : [media];
+    const images = [];
+    const videos = [];
+    const seen = new Set();
+
+    for (const m of slides) {
+      if (!m || !m.image_versions2) continue;
+      const pick = igCandidatesPick(m.image_versions2.candidates);
+      const poster = pick ? abs(pick.url) : "";
+      const video = Array.isArray(m.video_versions) ? m.video_versions.find((v) => v && v.url) : null;
+      if (video) {
+        // 视频这一页只留封面，不塞进图片列表
+        videos.push({ url: abs(video.url), kind: "video", poster, note: "" });
+        continue;
+      }
+      if (!poster) continue;
+      const key = poster.split("?")[0];
+      if (seen.has(key)) continue;
+      seen.add(key);
+      images.push({ url: poster, alt: "" });
+    }
+
+    const caption = String((media.caption && media.caption.text) || "").trim();
+    const user = (media.owner && media.owner.username) || (media.user && media.user.username) || "";
+    const takenAt = media.taken_at ? new Date(media.taken_at * 1000).toISOString() : "";
+    const markdown = cleanMarkdown(
+      [escapeLeadingHash(caption), imagesToMarkdown(images)].filter(Boolean).join("\n\n")
+    );
+
+    return {
+      kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
+      title: caption ? caption.split("\n")[0].slice(0, 80) : user,
+      author: user,
+      authorUrl: user ? `https://www.instagram.com/${user}/` : "",
+      publishedAt: takenAt,
+      text: caption,
+      markdown,
+      videos,
+      loggedOut: false
+    };
+  }
+
+  function igFromMeta() {
+    const ogTitle = meta("og:title");
+    const desc = meta("description") || meta("og:description");
+    const image = abs(meta("og:image"));
+    let author = "";
+    let title = "";
+    const m = ogTitle.match(/^Instagram\s*(?:用户)?\s*([^:：]+?)\s*[:：]\s*["“]([\s\S]*?)["”]\s*$/);
+    if (m) {
+      author = m[1].trim();
+      title = m[2].trim().split("\n")[0].slice(0, 80);
+    } else {
+      const m2 = ogTitle.match(/^(.*?)\s*[(@（]/);
+      author = (m2 ? m2[1] : ogTitle).trim();
+      title = author;
+    }
+    const text = desc.replace(/^.*?["“]/, "").replace(/["”].*$/, "").trim();
+    const markdown = cleanMarkdown([text, image ? `![](${image})` : ""].filter(Boolean).join("\n\n"));
+    return {
+      kind: "post",
+      title,
+      author,
+      authorUrl: author ? `https://www.instagram.com/${author.replace(/^@/, "")}/` : "",
+      publishedAt: textOf("time") ? $("time").getAttribute("datetime") || "" : "",
+      text,
+      markdown,
+      videos: [],
+      loggedOut: !$("article")
+    };
+  }
+
+  async function collectInstagram() {
+    await waitFor(() => $("article") || meta("og:title"), 12000);
+
+    // 先读内嵌 JSON：DOM 里的 <img> 是 640×640 的方形裁切图，而且一次只有一张
+    const fromJson = igFromPostJson();
+    if (fromJson && (fromJson.videos.length || /!\[[^\]]*\]\(https?:/.test(fromJson.markdown))) {
+      return fromJson;
+    }
+
+    const art = $("article");
+    if (!art) return igFromMeta();
+
+    const images = [];
+    const seen = new Set();
+    const grab = () => {
+      $$("img", art).forEach((img) => {
+        const url = igBest(img.currentSrc || img.getAttribute("src"));
+        if (!url || isJunkImage(url, img.naturalWidth)) return;
+        if (url.startsWith("data:")) return;
+        const key = url.split("?")[0];
+        if (seen.has(key)) return;
+        seen.add(key);
+        images.push({ url, w: img.naturalWidth, h: img.naturalHeight, alt: img.getAttribute("alt") || "" });
+      });
+    };
+    grab();
+
+    // 多图：点「下一张」把每一张都读一遍，最多 10 次
+    for (let i = 0; i < 10; i += 1) {
+      const next = $$("button", art).find((b) => /^(Next|下一步|下一张|Ver seguinte)$/i.test(b.getAttribute("aria-label") || ""));
+      if (!next) break;
+      next.click();
+      await sleep(650);
+      grab();
+    }
+
+    const caption = textOf("h1", art) || meta("og:description");
+    const authorLink = $('header a[href^="/"]', art);
+    const author = authorLink ? authorLink.getAttribute("href").replace(/\//g, "") : "";
+    const timeEl = $("time", art);
+    const imagesMd = images.map((img) => `![](${img.url})`).join("\n\n");
+    const markdown = cleanMarkdown([escapeLeadingHash(caption), imagesMd].filter(Boolean).join("\n\n"));
+
+    const videos = [];
+    const videoEl = $("video", art);
+    const perf = performance
+      .getEntriesByType("resource")
+      .map((e) => e.name)
+      .filter((n) => /\.mp4(\?|$)/i.test(n) && /cdninstagram|fbcdn/i.test(n));
+    if (videoEl || perf.length) {
+      videos.push({
+        url: perf[0] || "",
+        kind: "video",
+        poster: videoEl ? abs(videoEl.getAttribute("poster")) : images[0] ? images[0].url : "",
+        note: perf.length ? "" : "视频地址需要登录后重新采集"
+      });
+    }
+
+    return {
+      kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
+      title: caption ? caption.split("\n")[0].slice(0, 80) : author,
+      author,
+      authorUrl: author ? `https://www.instagram.com/${author}/` : "",
+      publishedAt: timeEl ? timeEl.getAttribute("datetime") || "" : "",
+      text: caption,
+      markdown,
+      videos,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* X                                                                   */
+  /* ------------------------------------------------------------------ */
+
+  function twimgBest(src) {
+    let url = abs(src);
+    if (!url) return "";
+    if (hostOf(url).endsWith("twimg.com")) {
+      url = url.replace(/([?&])name=[^&]+/, "$1name=orig");
+      if (!/[?&]name=/.test(url)) url += (url.includes("?") ? "&" : "?") + "name=orig";
+      url = url.replace(/[?&]name=orig&?$/, (m) => m.replace(/&$/, ""));
+    }
+    return url;
+  }
+
+  function xFromMeta() {
+    const ogTitle = meta("og:title");
+    const text = meta("og:description") || "";
+    const image = abs(meta("og:image"));
+    const author = (ogTitle.match(/X\s*上的\s*(.*?)\s*[(@（]/) || ogTitle.match(/^(.*?)\s*[(@（]/) || [])[1] || "";
+    const markdown = cleanMarkdown([text, image ? `![](${image})` : ""].filter(Boolean).join("\n\n"));
+    return {
+      kind: "post",
+      title: text.split("\n")[0].slice(0, 80),
+      author: author.trim(),
+      authorUrl: author ? `https://x.com/${author.trim()}` : "",
+      publishedAt: "",
+      text,
+      markdown,
+      videos: [],
+      loggedOut: !$('article[data-testid="tweet"]')
+    };
+  }
+
+  async function collectX() {
+    await waitFor(() => $('article[data-testid="tweet"]') || meta("og:description"), 15000);
+    const art = $('article[data-testid="tweet"]');
+    if (!art) return xFromMeta();
+
+    const text = textOf('[data-testid="tweetText"]', art) || meta("og:description");
+    const nameBlock = $('[data-testid="User-Name"]', art);
+    let author = "";
+    if (nameBlock) {
+      const link = $$('a[href^="/"]', nameBlock).find((a) => !a.href.includes("/status/"));
+      if (link) author = link.getAttribute("href").replace(/\//g, "");
+    }
+    const timeEl = $("time", art);
+
+    const images = [];
+    const seen = new Set();
+    $$('[data-testid="tweetPhoto"] img', art).forEach((img) => {
+      const url = twimgBest(img.currentSrc || img.getAttribute("src"));
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      images.push({ url, w: img.naturalWidth, h: img.naturalHeight });
+    });
+
+    const videos = [];
+    const videoEl = $("video", art);
+    const perf = performance
+      .getEntriesByType("resource")
+      .map((e) => e.name)
+      .filter((n) => /\.mp4(\?|$)/i.test(n) && /video\.twimg\.com/i.test(n));
+    if (videoEl || perf.length) {
+      videos.push({
+        url: perf.sort((a, b) => b.length - a.length)[0] || "",
+        kind: "video",
+        poster: videoEl ? abs(videoEl.getAttribute("poster")) : images[0] ? images[0].url : "",
+        note: perf.length ? "" : "视频需要登录后重新采集"
+      });
+    }
+
+    const markdown = cleanMarkdown(
+      [escapeLeadingHash(text), images.map((img) => `![](${img.url})`).join("\n\n")].filter(Boolean).join("\n\n")
+    );
+
+    return {
+      kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
+      title: text.split("\n")[0].slice(0, 120),
+      author,
+      authorUrl: author ? `https://x.com/${author}` : "",
+      publishedAt: timeEl ? timeEl.getAttribute("datetime") || "" : "",
+      text,
+      markdown,
+      videos,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Facebook                                                            */
+  /* ------------------------------------------------------------------ */
+
+  const FB_NOISE = /^(赞|评论|分享|所有心情|最相关|写评论|Like|Comment|Share|All reactions|Most relevant)$/i;
+
+  function fbFromMeta() {
+    const title = meta("og:title");
+    const text = meta("og:description") || "";
+    const image = abs(meta("og:image"));
+    const markdown = cleanMarkdown([text, image ? `![](${image})` : ""].filter(Boolean).join("\n\n"));
+    return {
+      kind: "post",
+      title: text.split("\n")[0].slice(0, 80) || title,
+      author: title,
+      authorUrl: "",
+      publishedAt: "",
+      text,
+      markdown,
+      videos: [],
+      loggedOut: !$('div[role="article"]')
+    };
+  }
+
+  async function collectFacebook() {
+    await waitFor(() => $('div[role="article"]') || meta("og:description"), 15000);
+    const arts = $$('div[role="article"]');
+    if (!arts.length) return fbFromMeta();
+
+    const post =
+      arts.find((a) =>
+        $('a[href*="/posts/"], a[href*="story_fbid"], a[href*="/videos/"], a[href*="/photo"]', a)
+      ) || arts[0];
+
+    // 正文：优先 FB 自己的正文容器，其次取最长的一段 dir=auto
+    let text = "";
+    const msgBox = $('[data-ad-preview="message"], [data-ad-comet-preview="message"]', post);
+    if (msgBox) {
+      text = $$('div[dir="auto"]', msgBox)
+        .map((el) => String(el.innerText || "").trim())
+        .filter((t) => t && !FB_NOISE.test(t))
+        .join("\n\n");
+    }
+    if (!text) {
+      const blocks = $$('div[dir="auto"]', post)
+        .map((el) => String(el.innerText || "").trim())
+        .filter((t) => t.length > 2 && !FB_NOISE.test(t));
+      blocks.sort((a, b) => b.length - a.length);
+      text = blocks[0] || meta("og:description") || "";
+    }
+
+    const images = [];
+    const seen = new Set();
+    $$('a[href*="/photo"] img, [data-imgperflogname] img', post).forEach((img) => {
+      const url = abs(img.currentSrc || img.getAttribute("src"));
+      if (!url || isJunkImage(url, img.naturalWidth)) return;
+      if (!/fbcdn/i.test(hostOf(url))) return;
+      const key = url.split("?")[0];
+      if (seen.has(key)) return;
+      seen.add(key);
+      images.push({ url, w: img.naturalWidth, h: img.naturalHeight });
+    });
+    if (!images.length) {
+      const cover = abs(meta("og:image"));
+      if (cover) images.push({ url: cover, w: 0, h: 0 });
+    }
+
+    const videos = [];
+    const videoEl = $("video", post);
+    const perf = performance
+      .getEntriesByType("resource")
+      .map((e) => e.name)
+      .filter((n) => /\.mp4(\?|$)/i.test(n) && /fbcdn/i.test(n));
+    if (videoEl || perf.length) {
+      videos.push({
+        url: perf[0] || "",
+        kind: "video",
+        poster: videoEl ? abs(videoEl.getAttribute("poster")) : images[0] ? images[0].url : "",
+        note: perf.length ? "" : "视频地址需要登录后重新采集"
+      });
+    }
+
+    const author =
+      textOf("h2 a, h3 a, strong a", post) ||
+      textOf('a[role="link"] span', post) ||
+      meta("og:title");
+
+    const markdown = cleanMarkdown(
+      [escapeLeadingHash(text), images.map((img) => `![](${img.url})`).join("\n\n")].filter(Boolean).join("\n\n")
+    );
+
+    return {
+      kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
+      title: text.split("\n")[0].slice(0, 100) || meta("og:title"),
+      author,
+      authorUrl: "",
+      publishedAt: textOf("a[aria-label][href*='/posts/'] span", post) || "",
+      text,
+      markdown,
+      videos,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Pinterest                                                           */
+  /* ------------------------------------------------------------------ */
+
+  function pinterestPinId() {
+    const fromPath = (location.pathname.match(/\/pin\/(\d{5,32})/i) || [])[1] || "";
+    if (fromPath) return fromPath;
+    const canonical = meta("og:url") || $('link[rel="canonical"]')?.getAttribute("href") || "";
+    return (String(canonical).match(/\/pin\/(\d{5,32})/i) || [])[1] || "";
+  }
+
+  function pinterestPinCandidate(value, pinId) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const id = String(value.id ?? value.pin_id ?? value.pinId ?? "");
+    if (pinId && id !== pinId) return false;
+    return Boolean(
+      value.images ||
+      value.image ||
+      value.videos ||
+      value.video_list ||
+      value.story_pin_data ||
+      value.video_url ||
+      value.video
+    );
+  }
+
+  function pinterestReduxState(props) {
+    return props?.initialReduxState || props?.props?.initialReduxState || props || null;
+  }
+
+  function pinterestPinFromState(state, pinId) {
+    const redux = pinterestReduxState(state);
+    if (!redux) return null;
+    const direct = pinId ? redux?.pins?.[pinId] : null;
+    if (pinterestPinCandidate(direct, pinId)) return direct;
+    const resources = redux?.resources?.PinResource;
+    if (resources && typeof resources === "object") {
+      for (const row of Object.values(resources)) {
+        if (pinterestPinCandidate(row?.data, pinId)) return row.data;
+      }
+    }
+    return deepFind(redux, (value) => pinterestPinCandidate(value, pinId));
+  }
+
+  function pinterestResourceError(pinId) {
+    const props =
+      jsonFromScript("__PWS_INITIAL_PROPS__") ||
+      jsonFromScript(/__PWS_INITIAL_PROPS__/);
+    const resources = pinterestReduxState(props)?.resources?.PinResource;
+    if (!resources || typeof resources !== "object") return null;
+    for (const row of Object.values(resources)) {
+      if (pinterestPinCandidate(row?.data, pinId)) continue;
+      const value = row?.error || row?.errors || row?.data || row;
+      if (!value || typeof value !== "object") continue;
+      const text = JSON.stringify(value);
+      if (/404|not found|未找到|不存在|不可见|code["']?\s*:\s*50\b/i.test(text)) {
+        return { notFound: true, message: text };
+      }
+      if (/unauthor|forbidden|permission|private|restricted|login|登录|无权限/i.test(text)) {
+        return { needLogin: true, message: text };
+      }
+    }
+    return null;
+  }
+
+  function pinterestPinData(pinId) {
+    const stateSources = [
+      jsonFromScript("__PWS_INITIAL_PROPS__"),
+      jsonFromScript(/__PWS_INITIAL_PROPS__/),
+      window.__PWS_INITIAL_PROPS__
+    ].filter(Boolean);
+    for (const source of stateSources) {
+      const pin = pinterestPinFromState(source, pinId);
+      if (pin) return pin;
+    }
+    const sources = [
+      window.__PWS_DATA__,
+      jsonFromScript("__PWS_DATA__"),
+      jsonFromScript(/__PWS_DATA__|PinResource|story_pin_data/i)
+    ].filter(Boolean);
+    for (const source of sources) {
+      const hit = deepFind(source, (value) => pinterestPinCandidate(value, pinId));
+      if (hit) return hit;
+    }
+    const ld = $$('script[type="application/ld+json"]')
+      .map((node) => parseJson(node.textContent || ""))
+      .find((value) => value && pinterestPinCandidate(value, pinId));
+    return ld || null;
+  }
+
+  function pinterestImageScore(url) {
+    const pathname = (() => {
+      try {
+        return new URL(url).pathname.toLowerCase();
+      } catch (e) {
+        return String(url || "").toLowerCase();
+      }
+    })();
+    if (/avatar|profile|user|75x75|30x30|_rs\//i.test(pathname)) return -1;
+    if (/\/originals\//.test(pathname)) return 100000;
+    const sized = /\/(?:control\d*\/)?(\d+)x\//.exec(pathname);
+    return sized ? Number(sized[1]) || 0 : 1;
+  }
+
+  function pinterestBestImage(value) {
+    const urls = collectUrls(
+      value,
+      (url) => /(^|\.)pinimg\.com$/i.test(hostOf(url)) && !/\.svg(\?|$)/i.test(url)
+    );
+    urls.sort((a, b) => pinterestImageScore(b) - pinterestImageScore(a));
+    return urls[0] || "";
+  }
+
+  function pinterestImages(pin) {
+    const out = [];
+    const add = (value) => {
+      const url = pinterestBestImage(value);
+      if (!url) return;
+      const key = url.replace(/\/(?:originals|control\d*\/\d+x|\d+x)\//i, "/");
+      if (out.some((item) => item.key === key)) return;
+      out.push({ url, key });
+    };
+    add(pin?.images);
+    add(pin?.image);
+    add(pin?.story_pin_data?.cover_image);
+    const pages = pin?.story_pin_data?.pages;
+    if (Array.isArray(pages)) {
+      pages.forEach((page) => {
+        add(page?.image);
+        add(page?.images);
+        add(page?.cover_image);
+      });
+    }
+    return out.map((item) => ({ url: item.url, alt: "" }));
+  }
+
+  function pinterestVideoUrls(pin) {
+    const rows = [];
+    const addList = (list) => {
+      if (!list || typeof list !== "object") return;
+      Object.values(list).forEach((item) => {
+        if (!item || typeof item !== "object") return;
+        const url = decodeText(item.url || item.src || "");
+        if (!/^https?:\/\//i.test(url) || !/\.mp4(?:\?|$)/i.test(url)) return;
+        rows.push({
+          url,
+          width: Number(item.width) || 0,
+          height: Number(item.height) || 0
+        });
+      });
+    };
+    addList(pin?.videos?.video_list);
+    addList(pin?.video_list);
+    const storyPages = pin?.story_pin_data?.pages;
+    if (Array.isArray(storyPages)) {
+      storyPages.forEach((page) => {
+        addList(page?.videos?.video_list);
+        addList(page?.video_list);
+      });
+    }
+    rows.sort((a, b) => {
+      if (a.height !== b.height) return b.height - a.height;
+      if (a.width !== b.width) return b.width - a.width;
+      return 0;
+    });
+    const direct = dedupeUrls(rows.map((row) => row.url));
+    if (direct.length) return direct;
+    const urls = collectUrls(
+      {
+        videos: pin?.videos,
+        video_list: pin?.video_list,
+        story: pin?.story_pin_data,
+        video: pin?.video,
+        video_url: pin?.video_url
+      },
+      (url) => /\.(?:mp4|webm|m4v)(?:\?|$)/i.test(url)
+    );
+    return dedupeUrls(urls);
+  }
+
+  function pinterestDomData() {
+    const imageNodes = $$(
+      '[data-test-id="pin-closeup-image"] img, [data-test-id="pin-image"] img, [data-test-id="pin"] img, main img[src*="pinimg.com"], img[src*="pinimg.com"]'
+    );
+    const images = [];
+    const seen = new Set();
+    for (const img of imageNodes) {
+      const url = abs(img.currentSrc || img.getAttribute("src"));
+      if (!url || isJunkImage(url, img.naturalWidth) || !/(^|\.)pinimg\.com$/i.test(hostOf(url))) continue;
+      if (img.naturalWidth && img.naturalWidth < 200) continue;
+      const key = url.replace(/\/(?:originals|control\d*\/\d+x|\d+x)\//i, "/");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      images.push({ url, alt: img.getAttribute("alt") || "" });
+    }
+    return images;
+  }
+
+  async function collectPinterest() {
+    await waitFor(
+      () => pinterestPinId() || $('[data-test-id="pin-closeup-image"]') || meta("og:title"),
+      12000
+    );
+
+    const pinId = pinterestPinId();
+    if (!pinId) {
+      throw new Error("这个 Pinterest Pin 不存在、已删除或当前账号不可见");
+    }
+    const pin = pinterestPinData(pinId);
+    if (!pin && /[?&]show_error=true(?:&|$)/i.test(location.href)) {
+      throw new Error("这个 Pinterest Pin 不存在、已删除或当前账号不可见");
+    }
+    const domImages = pinterestDomData();
+    const images = pin ? pinterestImages(pin) : domImages;
+    if (!images.length) domImages.forEach((img) => images.push(img));
+
+    const body = pickText(
+      pin?.description,
+      pin?.closeup_unified_description,
+      pin?.grid_description,
+      pin?.unauth_on_page_description,
+      pin?.closeup_description,
+      textOf('[data-test-id="truncated-description"]'),
+      textOf('[data-test-id="pin-description"]'),
+      textOf('[data-test-id="closeup-description"]'),
+      textOf('[data-test-id="description-content-container"]'),
+      textOf('[data-test-id="structured-description"]'),
+      meta("og:description")
+    );
+    const title = pickText(
+      pin?.title,
+      pin?.unauth_on_page_title,
+      pin?.grid_title,
+      pin?.seo_title,
+      textOf("h1"),
+      meta("og:title"),
+      body.split("\n")[0]
+    );
+    const pinner = pin?.pinner || pin?.owner || {};
+    const author = pickText(
+      pinner.full_name,
+      pinner.username,
+      pin?.origin_pinner?.full_name,
+      pin?.origin_pinner?.username,
+      textOf('[data-test-id="creator-profile-name"]'),
+      meta("author")
+    );
+    const authorSlug = pickText(pinner.username, author);
+    const videoUrls = pinterestVideoUrls(pin);
+    const domVideo = $("video");
+    if (domVideo) {
+      const src = abs(domVideo.currentSrc || domVideo.getAttribute("src"));
+      if (/\.mp4(?:\?|$)/i.test(src) && !videoUrls.includes(src)) videoUrls.unshift(src);
+    }
+    const poster = images[0]?.url || abs(domVideo?.getAttribute("poster"));
+    const videos = videoUrls.length
+      ? [{ url: videoUrls[0], fallbacks: videoUrls.slice(1), kind: "video", poster }]
+      : [];
+
+    const pageText = String(document.body?.innerText || "");
+    const loginModal = Boolean(
+      $('[data-test-id="fullPageSignupModal"], [data-test-id="login-modal-redesign"], input[type="password"]')
+    );
+    const loginGate = /log in to see|sign in to see|登录后查看这个 Pin|登录后查看此 Pin|登录以查看/i.test(pageText);
+    if (!images.length && !videos.length) {
+      const resourceError = pinterestResourceError(pinId);
+      if (resourceError?.notFound) {
+        throw new Error("这个 Pinterest Pin 不存在、已删除或当前账号不可见");
+      }
+      return {
+        needLogin: Boolean(resourceError?.needLogin || loginModal || loginGate),
+        loggedOut: Boolean(loginModal || loginGate),
+        error: resourceError?.needLogin || loginModal || loginGate
+          ? "这个 Pinterest Pin 需要登录后才能查看"
+          : "",
+        title
+      };
+    }
+
+    return {
+      kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
+      title: title || `Pinterest ${pinId}`,
+      author,
+      authorUrl: authorSlug ? `https://www.pinterest.com/${authorSlug.replace(/^@/, "")}/` : "",
+      publishedAt: isoTime(pin?.created_at || pin?.createdAt || ""),
+      text: body,
+      markdown: cleanMarkdown([escapeLeadingHash(body), imagesToMarkdown(images)].filter(Boolean).join("\n\n")),
+      images,
+      videos,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* YouTube                                                             */
+  /* ------------------------------------------------------------------ */
+
+  function youtubeVideoId() {
+    const host = hostOf(location.href);
+    if (host === "youtu.be") return (location.pathname.split("/").filter(Boolean)[0] || "").slice(0, 32);
+    const queryId = new URLSearchParams(location.search).get("v") || "";
+    if (queryId) return queryId;
+    return (
+      (location.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{6,})/) || [])[1] || ""
+    );
+  }
+
+  function youtubePlayerResponse() {
+    const wanted = youtubeVideoId();
+    const candidates = [];
+    try {
+      const player = document.getElementById("movie_player");
+      if (player && typeof player.getPlayerResponse === "function") candidates.push(player.getPlayerResponse());
+    } catch (e) {
+      /* ignore */
+    }
+    if (window.ytInitialPlayerResponse) candidates.push(window.ytInitialPlayerResponse);
+    for (const value of candidates) {
+      const id = String(value?.videoDetails?.videoId || "");
+      if (value && (!wanted || !id || id === wanted)) return value;
+    }
+    return candidates[0] || null;
+  }
+
+  function youtubeHasAudio(format) {
+    const mime = String(format?.mimeType || "").toLowerCase();
+    return /mp4a|opus|audio\//.test(mime);
+  }
+
+  function youtubeFormatScore(format) {
+    return [
+      Number(format?.height) || 0,
+      Number(format?.width) || 0,
+      Number(format?.fps) || 0,
+      Number(format?.bitrate || format?.averageBitrate) || 0
+    ];
+  }
+
+  function youtubeFormats(response) {
+    const data = response?.streamingData || {};
+    return [
+      ...(Array.isArray(data.formats) ? data.formats : []),
+      ...(Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [])
+    ].filter((format) => /^https?:\/\//i.test(String(format?.url || "")));
+  }
+
+  async function youtubeAndroidPlayer(videoId) {
+    const key = window.ytcfg?.get?.("INNERTUBE_API_KEY") || "";
+    if (!videoId || !key) return null;
+    try {
+      const response = await fetch(
+        `/youtubei/v1/player?key=${encodeURIComponent(key)}&prettyPrint=false`,
+        {
+          method: "POST",
+          credentials: "include",
+          cache: "no-store",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            videoId,
+            params: "CgIQBg==",
+            contentCheckOk: true,
+            racyCheckOk: true,
+            context: {
+              client: {
+                clientName: "ANDROID",
+                clientVersion: "20.10.38",
+                androidSdkVersion: 30,
+                hl: "en",
+                gl: "US"
+              }
+            }
+          }),
+          signal:
+            typeof AbortSignal.timeout === "function"
+              ? AbortSignal.timeout(15000)
+              : undefined
+        }
+      );
+      if (!response.ok) return null;
+      return await response.json();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function collectYoutube() {
+    await waitFor(() => youtubePlayerResponse() || meta("og:title"), 15000);
+    const videoId = youtubeVideoId();
+    const player = youtubePlayerResponse();
+    const playability = player?.playabilityStatus || {};
+    const status = String(playability.status || "").toUpperCase();
+    const reason = String(playability.reason || "");
+    const details = player?.videoDetails || {};
+    if (
+      status === "LOGIN_REQUIRED" ||
+      status === "AGE_VERIFICATION_REQUIRED" ||
+      /sign in|log in|not a bot|age|私密|会员|登录/i.test(reason)
+    ) {
+      return {
+        needLogin: true,
+        error: `YouTube 需要登录或完成验证：${reason || status || "请先登录"}`
+      };
+    }
+    if (details.isPrivate) {
+      return { needLogin: true, error: "这个 YouTube 视频是私密内容，需要登录或授权" };
+    }
+    if (details.isLive || playability.liveStreamability) {
+      throw new Error("暂不支持下载 YouTube 直播内容");
+    }
+
+    let formats = youtubeFormats(player);
+    if (!formats.some((format) => /^https?:\/\//i.test(String(format.url || "")) && youtubeHasAudio(format))) {
+      const android = await youtubeAndroidPlayer(videoId);
+      const androidStatus = String(android?.playabilityStatus?.status || "").toUpperCase();
+      const androidReason = String(android?.playabilityStatus?.reason || "");
+      if (
+        androidStatus === "LOGIN_REQUIRED" ||
+        androidStatus === "AGE_VERIFICATION_REQUIRED" ||
+        /sign in|log in|not a bot|age|私密|会员|登录/i.test(androidReason)
+      ) {
+        return {
+          needLogin: true,
+          error: `YouTube 需要登录或完成验证：${androidReason || androidStatus}`
+        };
+      }
+      if (android) formats = [...formats, ...youtubeFormats(android)];
+    }
+    const muxed = formats
+      .filter(
+        (format) =>
+          youtubeHasAudio(format) &&
+          /^video\//i.test(String(format.mimeType || "")) &&
+          !format.isTypeOTF
+      )
+      .sort((a, b) => {
+        const aa = youtubeFormatScore(a);
+        const bb = youtubeFormatScore(b);
+        for (let i = 0; i < aa.length; i += 1) {
+          if (aa[i] !== bb[i]) return bb[i] - aa[i];
+        }
+        return 0;
+      });
+    const videoOnly = formats
+      .filter((format) => !youtubeHasAudio(format) && /^video\//i.test(String(format.mimeType || "")))
+      .sort((a, b) => {
+        const aa = youtubeFormatScore(a);
+        const bb = youtubeFormatScore(b);
+        for (let i = 0; i < aa.length; i += 1) {
+          if (aa[i] !== bb[i]) return bb[i] - aa[i];
+        }
+        return 0;
+      });
+    const urls = [];
+    const chosen = muxed[0] || videoOnly[0];
+    if (chosen?.url) urls.push(chosen.url);
+    (muxed.length ? muxed.slice(1) : videoOnly.slice(1)).forEach((format) => {
+      if (format.url) urls.push(format.url);
+    });
+
+    if (!urls.length) {
+      if (status === "UNPLAYABLE" || status === "ERROR") {
+        throw new Error(reason || "这个 YouTube 视频当前无法播放");
+      }
+      throw new Error("没有在 YouTube 页面里找到可直接下载的 MP4 视频");
+    }
+
+    const title = pickText(
+      details.title,
+      textOf("h1 yt-formatted-string"),
+      textOf("h1"),
+      meta("og:title")
+    );
+    const author = pickText(details.author, meta("og:site_name"));
+    const authorUrl = details.channelId ? `https://www.youtube.com/channel/${details.channelId}` : "";
+    const description = pickText(
+      details.shortDescription,
+      meta("og:description")
+    );
+    const publishedAt = isoTime(
+      player?.microformat?.playerMicroformatRenderer?.publishDate ||
+      player?.microformat?.playerMicroformatRenderer?.uploadDate ||
+      ""
+    );
+    const thumbs = details.thumbnail?.thumbnails || [];
+    const poster = [...thumbs].sort((a, b) => (b.width || 0) - (a.width || 0))[0]?.url || "";
+    const notes = [];
+    if (!muxed.length && chosen) {
+      notes.push("YouTube 没有返回带音频的单文件 MP4，ZIP 中下载的是无声画面；登录后重试可能得到带音频的版本");
+    }
+    return {
+      kind: "video",
+      title: title || videoId || "YouTube 视频",
+      author,
+      authorUrl,
+      publishedAt,
+      text: description,
+      markdown: escapeLeadingHash(description),
+      images: [],
+      videos: [
+        {
+          url: urls[0],
+          fallbacks: urls.slice(1),
+          kind: "video",
+          poster,
+          note: muxed.length ? "" : "可能是无声画面"
+        }
+      ],
+      notes,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* TikTok                                                              */
+  /* ------------------------------------------------------------------ */
+
+  function tiktokPostId() {
+    return (
+      (location.pathname.match(/\/(?:video|photo)\/(\d{6,})/) || [])[1] ||
+      (location.pathname.match(/\/v\/(\d+)\.html/) || [])[1] ||
+      ""
+    );
+  }
+
+  function tiktokDetail() {
+    const wanted = tiktokPostId();
+    const sources = [
+      window.__UNIVERSAL_DATA_FOR_REHYDRATION__,
+      jsonFromScript("__UNIVERSAL_DATA_FOR_REHYDRATION__"),
+      jsonFromScript(/__UNIVERSAL_DATA_FOR_REHYDRATION__|itemStruct|webapp\.video-detail/i),
+      window.SIGI_STATE
+    ].filter(Boolean);
+    const scopeKeys = ["webapp.video-detail", "webapp.photo-detail", "webapp.image-detail"];
+    for (const source of sources) {
+      const scope = source.__DEFAULT_SCOPE__ || source;
+      for (const key of scopeKeys) {
+        const detail = scope?.[key]?.itemInfo?.itemStruct;
+        if (detail && (!wanted || String(detail.id || "") === String(wanted))) return detail;
+      }
+      const hit = deepFind(source, (value) => {
+        if (!value || typeof value !== "object") return false;
+        const id = String(value.id || value.awemeId || "");
+        return (
+          (!wanted || id === wanted) &&
+          (value.desc != null || value.video || value.imagePost) &&
+          (value.author || value.stats || value.video || value.imagePost)
+        );
+      });
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function tiktokVideoUrls(detail) {
+    const candidates = [];
+    const add = (value) => {
+      const url = decodeText(value);
+      if (/^https?:\/\//i.test(url) && !candidates.includes(url)) candidates.push(url);
+    };
+    const bitrates = Array.isArray(detail?.video?.bitrateInfo) ? [...detail.video.bitrateInfo] : [];
+    bitrates
+      .sort((a, b) => (Number(b?.Bitrate) || 0) - (Number(a?.Bitrate) || 0))
+      .forEach((item) => {
+        const urls = item?.PlayAddr?.UrlList || item?.playAddr?.urlList || [];
+        if (Array.isArray(urls)) urls.forEach(add);
+      });
+    add(detail?.video?.playAddr);
+    add(detail?.video?.downloadAddr);
+    const structured = detail?.video?.PlayAddrStruct?.UrlList || detail?.video?.playAddrStruct?.urlList;
+    if (Array.isArray(structured)) structured.forEach(add);
+    return dedupeUrls(candidates);
+  }
+
+  function tiktokImageUrl(imageData) {
+    const urls = imageData?.imageURL?.urlList || imageData?.imageUrl?.urlList || [];
+    return (
+      urls.find((url) => /\.jpe?g(?:\?|$)/i.test(String(url))) ||
+      urls.find((url) => /^https?:\/\//i.test(String(url))) ||
+      ""
+    );
+  }
+
+  function tiktokDomVideos() {
+    const out = [];
+    $$("video").forEach((video) => {
+      const src = abs(video.currentSrc || video.getAttribute("src"));
+      if (/^https?:\/\//i.test(src) && !out.includes(src)) out.push(src);
+    });
+    performance
+      .getEntriesByType("resource")
+      .map((entry) => entry.name)
+      .filter((url) => /tiktokcdn|tiktokv|ibytedtos/i.test(url) && /\.mp4(?:\?|$)/i.test(url))
+      .forEach((url) => {
+        if (!out.includes(url)) out.push(url);
+      });
+    return out;
+  }
+
+  function tiktokDomImages() {
+    const root =
+      document.querySelector("article#one-column-item-0, #media-card-0, article") || document;
+    const out = [];
+    const seen = new Set();
+    root.querySelectorAll('img[class*="ImgPhotoSlide"], #media-card-0 img').forEach((img) => {
+      const url = abs(img.currentSrc || img.getAttribute("src"));
+      if (!url || isJunkImage(url, img.naturalWidth)) return;
+      let key = url.split("?")[0];
+      try {
+        const u = new URL(url);
+        key = u.hostname + u.pathname;
+      } catch (e) {
+        /* keep default key */
+      }
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ url, alt: img.getAttribute("alt") || "" });
+    });
+    return out;
+  }
+
+  async function collectTiktok() {
+    await waitFor(
+      () => tiktokDetail() || $("video") || meta("og:title"),
+      15000
+    );
+    const detail = tiktokDetail();
+    if (detail?.isContentClassified) {
+      return { needLogin: true, error: "这个 TikTok 内容需要登录或年龄验证" };
+    }
+
+    const authorData = detail?.author || {};
+    const imageData = detail?.imagePost?.images;
+    const detailImages = [];
+    if (Array.isArray(imageData)) {
+      imageData.forEach((item) => {
+        const url = tiktokImageUrl(item);
+        if (url) detailImages.push({ url: decodeText(url), alt: "" });
+      });
+    }
+    const videoUrls = detailImages.length ? [] : tiktokVideoUrls(detail);
+    if (!detailImages.length && !videoUrls.length) {
+      tiktokDomVideos().forEach((url) => videoUrls.push(url));
+    }
+    const images = detailImages.length ? detailImages : [];
+    if (!images.length && !videoUrls.length) images.push(...tiktokDomImages());
+    const body = pickText(
+      detail?.desc,
+      textOf('[data-e2e="browse-video-desc"]'),
+      textOf('[data-e2e="video-desc"]'),
+      textOf('#one-column-item-0 [data-e2e="video-desc"]'),
+      meta("og:description")
+    );
+    const title = pickText(
+      detail?.shareMeta?.title,
+      textOf('[data-e2e="browse-video-desc"]'),
+      body.split("\n")[0],
+      meta("og:title"),
+      "TikTok 视频"
+    );
+    const author = pickText(
+      authorData.nickname,
+      authorData.uniqueId,
+      textOf('[data-e2e="browse-username"]'),
+      textOf('[data-e2e="browse-user-username"]'),
+      (() => {
+        const link = $('a[data-e2e="video-author-avatar"]');
+        return link ? link.getAttribute("href")?.replace(/^\/@/, "") || "" : "";
+      })(),
+      meta("author")
+    );
+    const poster = abs(
+      detail?.video?.cover ||
+      detail?.video?.originCover ||
+      detail?.video?.dynamicCover ||
+      $("video")?.getAttribute("poster") ||
+      images[0]?.url ||
+      ""
+    );
+    const videos = videoUrls.length
+      ? [{ url: videoUrls[0], fallbacks: videoUrls.slice(1), kind: "video", poster }]
+      : [];
+
+    if (!images.length && !videos.length) {
+      const pageText = String(document.body?.innerText || "");
+      if (/目前无法观看|视频不存在|内容不存在|作品不存在|已被删除|item doesn't exist/i.test(pageText)) {
+        throw new Error("这个 TikTok 内容不存在或已经被删除");
+      }
+      const loginGate = /log in|sign in|登录|verify to continue/i.test(pageText);
+      if (loginGate) {
+        return { needLogin: true, error: "这个 TikTok 内容需要先登录后才能查看" };
+      }
+      throw new Error("TikTok 页面没有返回这条帖子的视频或图片");
+    }
+
+    return {
+      kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
+      title,
+      author,
+      authorUrl: authorData.uniqueId ? `https://www.tiktok.com/@${authorData.uniqueId}` : "",
+      publishedAt: isoTime(detail?.createTime || ""),
+      text: body,
+      markdown: cleanMarkdown([escapeLeadingHash(body), imagesToMarkdown(images)].filter(Boolean).join("\n\n")),
+      images,
+      videos,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 抖音                                                                */
+  /* ------------------------------------------------------------------ */
+
+  function douyinAwemeId() {
+    return (
+      (location.pathname.match(/\/(?:video|note|slides)\/(\d{8,32})/) || [])[1] ||
+      (new URLSearchParams(location.search).get("modal_id") || "")
+    );
+  }
+
+  function douyinDetailFromPage(wanted) {
+    const sources = [
+      window._ROUTER_DATA,
+      jsonFromScript(/window\._ROUTER_DATA|_ROUTER_DATA/),
+      jsonFromScript("RENDER_DATA"),
+      window.INITIAL_STATE,
+      jsonFromScript(/RENDER_DATA|aweme_detail|item_list/i)
+    ].filter(Boolean);
+    for (const source of sources) {
+      const hit = deepFind(source, (value) => {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+        const id = String(value.aweme_id || value.awemeId || "");
+        if (wanted && id !== wanted) return false;
+        return Boolean(
+          (value.video || value.images || value.image_infos) &&
+          (value.desc != null || value.author || value.statistics)
+        );
+      });
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  async function douyinApiDetail(wanted) {
+    if (!wanted || hostOf(location.href) !== "www.douyin.com") return null;
+    const version = (String(navigator.userAgent || "").match(/Chrome\/(\d+(?:\.\d+)*)/) || [])[1] || "131.0.0.0";
+    const query = new URLSearchParams({
+      aweme_id: wanted,
+      device_platform: "webapp",
+      aid: "6383",
+      channel: "channel_pc_web",
+      request_source: "600",
+      origin_type: "video_page",
+      pc_client_type: "1",
+      version_code: "190500",
+      version_name: "19.5.0",
+      cookie_enabled: String(document.cookie.length > 0),
+      screen_width: String(window.screen?.width || 1280),
+      screen_height: String(window.screen?.height || 900),
+      browser_language: navigator.language || "zh-CN",
+      browser_platform: navigator.platform || "MacIntel",
+      browser_name: "Chrome",
+      browser_version: version,
+      browser_online: String(navigator.onLine !== false),
+      engine_name: "Blink",
+      engine_version: version,
+      platform: "PC"
+    });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const response = await fetch(`/aweme/v1/web/aweme/detail/?${query.toString()}`, {
+          credentials: "include",
+          cache: "no-store",
+          headers: { accept: "application/json, text/plain, */*" },
+          signal:
+            typeof AbortSignal.timeout === "function"
+              ? AbortSignal.timeout(10000)
+              : undefined
+        });
+        if (!response.ok) continue;
+        const payload = await response.json();
+        const detail =
+          payload?.aweme_detail ||
+          (Array.isArray(payload?.aweme_details) ? payload.aweme_details[0] : null);
+        if (detail) return { detail };
+        const message = String(payload?.status_msg || "");
+        if (/登录|验证|captcha|frequency|frequent/i.test(message)) {
+          return { needLogin: true, error: message };
+        }
+        if (payload && payload.status_code != null) return { error: message || `抖音接口返回 ${payload.status_code}` };
+      } catch (e) {
+        /* retry */
+      }
+      await sleep(700);
+    }
+    return null;
+  }
+
+  function douyinCleanVideoUrl(url) {
+    return decodeText(url)
+      .replace(/\/playwm\//i, "/play/")
+      .replace(/([?&])watermark=1(?=&|$)/i, "$1watermark=0");
+  }
+
+  function douyinVideoCandidates(detail) {
+    const out = [];
+    const addAddress = (address) => {
+      const urls = Array.isArray(address?.url_list) ? address.url_list : [];
+      urls.forEach((value) => {
+        const url = douyinCleanVideoUrl(value);
+        if (
+          /^https?:\/\//i.test(url) &&
+          !/\.mp3(?:[?#]|$)|ies-music/i.test(url) &&
+          !out.includes(url)
+        ) {
+          out.push(url);
+        }
+      });
+    };
+    const renditions = Array.isArray(detail?.video?.bit_rate) ? [...detail.video.bit_rate] : [];
+    renditions
+      .sort((a, b) => (Number(b?.bit_rate) || 0) - (Number(a?.bit_rate) || 0))
+      .forEach((item) => addAddress(item?.play_addr));
+    addAddress(detail?.video?.play_addr);
+    addAddress(detail?.video?.play_addr_h264);
+    addAddress(detail?.video?.download_addr);
+    return out;
+  }
+
+  function douyinBestImage(imageData) {
+    for (const value of [
+      imageData?.url_list,
+      imageData?.display_image?.url_list,
+      imageData?.origin_cover?.url_list,
+      imageData?.cover?.url_list,
+      imageData?.image?.url_list
+    ]) {
+      if (Array.isArray(value)) {
+        const url = value.find((item) => /^https?:\/\//i.test(String(item || "")));
+        if (url) return decodeText(url);
+      }
+    }
+    return "";
+  }
+
+  function douyinDomImages() {
+    const out = [];
+    const nodes = $$(
+      '[data-e2e="image-gallery"] img, .swiper-slide img, .image-container img, [data-e2e="detail-video"] img, main img'
+    );
+    for (const img of nodes) {
+      const url = abs(img.currentSrc || img.getAttribute("src"));
+      if (!url || !/douyinpic|byteimg/i.test(hostOf(url)) || isJunkImage(url, img.naturalWidth)) continue;
+      if (img.naturalWidth && img.naturalWidth < 200) continue;
+      if (!out.some((item) => item.url === url)) out.push({ url, alt: "" });
+    }
+    return out.slice(0, 30);
+  }
+
+  function douyinDomVideos() {
+    const out = [];
+    $$("video").forEach((video) => {
+      const src = abs(video.currentSrc || video.getAttribute("src"));
+      if (/^https?:\/\//i.test(src) && !out.includes(src)) out.push(src);
+    });
+    performance
+      .getEntriesByType("resource")
+      .map((entry) => entry.name)
+      .filter((url) => /douyinvod|aweme\.snssdk/i.test(url) && /mime_type=video_mp4|\.mp4(?:[?#]|$)/i.test(url))
+      .forEach((url) => {
+        if (!out.includes(url)) out.push(url);
+      });
+    return out;
+  }
+
+  async function collectDouyin() {
+    await waitFor(
+      () => douyinDetailFromPage(douyinAwemeId()) || $("video") || meta("og:title"),
+      15000
+    );
+    const wanted = douyinAwemeId();
+    let detail = douyinDetailFromPage(wanted);
+    let apiNeedLogin = false;
+    if (!detail) {
+      const fromApi = await douyinApiDetail(wanted);
+      if (fromApi?.detail) detail = fromApi.detail;
+      if (fromApi?.needLogin) apiNeedLogin = true;
+    }
+
+    const body = pickText(
+      detail?.desc,
+      textOf('[data-e2e="video-desc"]'),
+      textOf('[data-e2e="detail-video-desc"]'),
+      textOf('[data-e2e="detail-video-info"]'),
+      meta("og:description")
+    );
+    const authorData = detail?.author || {};
+    const author = pickText(
+      authorData.nickname,
+      authorData.unique_id,
+      textOf('[data-e2e="video-author-name"]'),
+      textOf('[data-e2e="user-name"]'),
+      textOf('[data-e2e="user-info"]'),
+      meta("author")
+    );
+    const title = pickText(
+      detail?.title,
+      body.split("\n")[0],
+      meta("og:title"),
+      "抖音作品"
+    );
+    const imageItems = Array.isArray(detail?.images)
+      ? detail.images
+      : Array.isArray(detail?.image_infos)
+        ? detail.image_infos
+        : [];
+    const images = imageItems
+      .map((item) => ({ url: douyinBestImage(item), alt: "" }))
+      .filter((item) => item.url);
+    const videoUrls = images.length ? [] : douyinVideoCandidates(detail);
+    if (!images.length && !videoUrls.length) videoUrls.push(...douyinDomVideos());
+    if (!images.length && !videoUrls.length) images.push(...douyinDomImages());
+    const poster = abs(
+      detail?.video?.cover?.url_list?.[0] ||
+      detail?.video?.origin_cover?.url_list?.[0] ||
+      $("video")?.getAttribute("poster") ||
+      images[0]?.url ||
+      ""
+    );
+    const videos = videoUrls.length
+      ? [{ url: videoUrls[0], fallbacks: videoUrls.slice(1), kind: "video", poster }]
+      : [];
+
+    if (!images.length && !videos.length) {
+      const pageText = String(document.body?.innerText || "");
+      if (/作品不存在|视频已删除|内容不存在|该作品已被删除/.test(pageText)) {
+        throw new Error("这个抖音作品不存在或已经被删除");
+      }
+      if (apiNeedLogin || /登录|log in|sign in/i.test(pageText)) {
+        return { needLogin: true, error: "这个抖音作品需要先登录后才能查看" };
+      }
+      if (/验证码|滑块验证|安全验证|访问过于频繁|captcha/i.test(pageText)) {
+        return { needLogin: true, error: "抖音要求完成安全验证，请先在页面里完成验证再下载" };
+      }
+      throw new Error("抖音页面没有返回这条作品的视频或图片");
+    }
+
+    return {
+      kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
+      title,
+      author,
+      authorUrl: authorData.sec_uid
+        ? `https://www.douyin.com/user/${authorData.sec_uid}`
+        : "",
+      publishedAt: isoTime(detail?.create_time || ""),
+      text: body,
+      markdown: cleanMarkdown([escapeLeadingHash(body), imagesToMarkdown(images)].filter(Boolean).join("\n\n")),
+      images,
+      videos,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 快手                                                                */
+  /* ------------------------------------------------------------------ */
+
+  function kuaishouPhotoId() {
+    return (
+      (location.pathname.match(/\/(?:short-video|photo)\/([A-Za-z0-9_-]{6,})/) || [])[1] ||
+      (location.pathname.match(/\/fw\/photo\/([A-Za-z0-9_-]{6,})/) || [])[1] ||
+      ""
+    );
+  }
+
+  function kuaishouState() {
+    return (
+      window.__APOLLO_STATE__ ||
+      window.INIT_STATE ||
+      jsonFromScript(/__APOLLO_STATE__|INIT_STATE|VisionVideoDetailPhoto/i)
+    );
+  }
+
+  function hydrateKuaishou(client, value, seen = new Set(), depth = 0) {
+    if (!value || typeof value !== "object" || depth > 20) return value;
+    if (Array.isArray(value)) {
+      return value.map((item) => hydrateKuaishou(client, item, seen, depth + 1));
+    }
+    if (value.type === "json" && Object.prototype.hasOwnProperty.call(value, "json")) {
+      return hydrateKuaishou(client, value.json, seen, depth + 1);
+    }
+    if (value.type === "id" && typeof value.id === "string" && client?.[value.id]) {
+      if (seen.has(value.id)) return null;
+      seen.add(value.id);
+      const hydrated = hydrateKuaishou(client, client[value.id], seen, depth + 1);
+      seen.delete(value.id);
+      return hydrated;
+    }
+    const out = {};
+    Object.entries(value).forEach(([key, child]) => {
+      out[key] = hydrateKuaishou(client, child, seen, depth + 1);
+    });
+    return out;
+  }
+
+  function kuaishouPhotoCandidate(value, wanted) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const id = String(value.id || value.photoId || "");
+    if (wanted && id !== wanted) return false;
+    const photo = value.photo && typeof value.photo === "object" ? value.photo : value;
+    return Boolean(
+      photo &&
+      (photo.photoUrl ||
+        photo.photoH265Url ||
+        photo.manifest ||
+        photo.manifestH265 ||
+        photo.videoResource ||
+        photo.mainMvUrls ||
+        photo.coverUrl)
+    );
+  }
+
+  function kuaishouDetail() {
+    const wanted = kuaishouPhotoId();
+    const state = kuaishouState();
+    if (!state) return null;
+    const client = state.defaultClient && typeof state.defaultClient === "object" ? state.defaultClient : state;
+    const direct = client?.[`VisionVideoDetailPhoto:${wanted}`];
+    if (direct) {
+      const photo = hydrateKuaishou(client, direct);
+      if (kuaishouPhotoCandidate(photo, wanted)) return { photo, detail: null, client };
+    }
+    const detail = deepFind(state, (value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+      if (value.photo && kuaishouPhotoCandidate(value.photo, wanted)) return true;
+      return kuaishouPhotoCandidate(value, wanted);
+    });
+    if (!detail) return null;
+    const hydrated = hydrateKuaishou(client, detail);
+    const photo =
+      hydrated?.photo && kuaishouPhotoCandidate(hydrated.photo, wanted)
+        ? hydrated.photo
+        : kuaishouPhotoCandidate(hydrated, wanted)
+          ? hydrated
+          : null;
+    return photo ? { photo, detail: hydrated, client } : null;
+  }
+
+  function kuaishouVideoUrls(photo) {
+    const values = [
+      photo?.photoUrl,
+      photo?.photoH265Url,
+      photo?.manifest,
+      photo?.manifestH265,
+      photo?.videoResource,
+      photo?.mainMvUrls
+    ];
+    return dedupeUrls(
+      collectUrls(values, (url) => /^https?:\/\//i.test(url) && !/\.m3u8(?:\?|$)/i.test(url))
+    );
+  }
+
+  async function collectKuaishou() {
+    await waitFor(() => kuaishouDetail() || $("video") || meta("og:title"), 15000);
+    const found = kuaishouDetail();
+    const photo = found?.photo || null;
+    const detail = found?.detail || null;
+    const body = pickText(
+      photo?.caption,
+      photo?.captionText,
+      photo?.description,
+      photo?.content,
+      textOf(".short-video-info-container-detail .video-info-title"),
+      textOf(".video-info-title"),
+      meta("og:description")
+    );
+    const author = pickText(
+      detail?.author?.name,
+      photo?.userName,
+      textOf(".profile-user-name-title"),
+      textOf("a.profile-user-name"),
+      textOf(".profile-user-name"),
+      textOf(".user-name"),
+      meta("author")
+    );
+    const title = pickText(
+      photo?.title,
+      photo?.workTitle,
+      body.split("\n")[0],
+      meta("og:title"),
+      "快手作品"
+    );
+    const videoUrls = kuaishouVideoUrls(photo);
+    if (!videoUrls.length) {
+      const video = $("video");
+      const src = abs(video?.currentSrc || video?.getAttribute("src"));
+      if (/^https?:\/\//i.test(src)) videoUrls.push(src);
+      performance
+        .getEntriesByType("resource")
+        .map((entry) => entry.name)
+        .filter((url) => /kwaicdn|ksyun/i.test(url) && /\.mp4(?:\?|$)/i.test(url))
+        .forEach((url) => {
+          if (!videoUrls.includes(url)) videoUrls.push(url);
+        });
+    }
+    const poster = abs(
+      photo?.coverUrl ||
+      photo?.coverUrls?.[0] ||
+      photo?.webpCoverUrls?.[0] ||
+      $("video")?.getAttribute("poster") ||
+      ""
+    );
+    const videos = videoUrls.length
+      ? [{ url: videoUrls[0], fallbacks: videoUrls.slice(1), kind: "video", poster }]
+      : [];
+
+    if (!videos.length) {
+      const pageText = String(document.body?.innerText || "");
+      if (/安全验证|滑块验证|请输入验证码|访问过于频繁|captcha|anticrawl/i.test(pageText)) {
+        return { needLogin: true, error: "快手要求完成安全验证，请先在页面里完成验证再下载" };
+      }
+      if (/登录|log in|sign in/i.test(pageText)) {
+        return { needLogin: true, error: "这个快手作品需要先登录后才能查看" };
+      }
+      throw new Error("快手页面没有返回这条作品的视频或图片");
+    }
+
+    return {
+      kind: "video",
+      title,
+      author,
+      authorUrl: photo?.userId
+        ? `https://www.kuaishou.com/profile/${photo.userId}`
+        : detail?.author?.id
+          ? `https://www.kuaishou.com/profile/${detail.author.id}`
+          : "",
+      publishedAt: isoTime(photo?.timestamp || photo?.createTime || ""),
+      text: body,
+      markdown: escapeLeadingHash(body),
+      images: [],
+      videos,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Bilibili                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function bilibiliVideoId() {
+    return (location.pathname.match(/\/video\/((?:BV[A-Za-z0-9]+|av\d+))/i) || [])[1] || "";
+  }
+
+  function bilibiliState() {
+    return window.__INITIAL_STATE__ || jsonFromScript(/__INITIAL_STATE__/);
+  }
+
+  function bilibiliViewFromState(id) {
+    const state = bilibiliState();
+    const video = state?.videoData || state?.video || null;
+    if (video && typeof video === "object") {
+      const part = Number(new URLSearchParams(location.search).get("p") || 0);
+      const pages = Array.isArray(video.pages) ? video.pages : [];
+      const page = part > 0 ? pages[part - 1] : pages[0];
+      return {
+        ...video,
+        cid: page?.cid || video.cid,
+        bvid: video.bvid || id,
+        aid: video.aid,
+        title: video.title,
+        desc: video.desc,
+        owner: video.owner,
+        stat: video.stat,
+        pic: video.pic,
+        pubdate: video.pubdate
+      };
+    }
+    return null;
+  }
+
+  async function bilibiliViewFromApi(id) {
+    try {
+      const params = id.toLowerCase().startsWith("bv") ? `bvid=${encodeURIComponent(id)}` : `aid=${encodeURIComponent(id.replace(/^av/i, ""))}`;
+      const response = await fetch(`https://api.bilibili.com/x/web-interface/view?${params}`, {
+        credentials: "include",
+        cache: "no-store",
+        signal:
+          typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(10000)
+            : undefined
+      });
+      if (!response.ok) return null;
+      const payload = await response.json();
+      return payload?.code === 0 && payload.data ? payload.data : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function bilibiliDirectUrls(playinfo) {
+    const data = playinfo?.data || playinfo?.result || playinfo;
+    const urls = [];
+    const durl = Array.isArray(data?.durl) ? data.durl : [];
+    durl.forEach((item) => {
+      const backups = item?.backup_url || item?.backupUrl || [];
+      if (Array.isArray(backups)) backups.forEach((url) => urls.push(decodeText(url)));
+      if (item?.url) urls.push(decodeText(item.url));
+    });
+    return dedupeUrls(urls);
+  }
+
+  function bilibiliDashUrls(playinfo) {
+    const data = playinfo?.data || playinfo?.result || playinfo;
+    const videos = Array.isArray(data?.dash?.video) ? [...data.dash.video] : [];
+    videos.sort((a, b) => {
+      const aa = [Number(a.height) || 0, Number(a.width) || 0, Number(a.bandwidth) || 0];
+      const bb = [Number(b.height) || 0, Number(b.width) || 0, Number(b.bandwidth) || 0];
+      for (let i = 0; i < aa.length; i += 1) {
+        if (aa[i] !== bb[i]) return bb[i] - aa[i];
+      }
+      return 0;
+    });
+    return videos.flatMap((item) => {
+      const urls = [item?.baseUrl || item?.base_url || item?.url];
+      const backups = item?.backupUrl || item?.backup_url || item?.backupUrls || item?.backup_urls;
+      if (Array.isArray(backups)) urls.push(...backups);
+      return dedupeUrls(urls);
+    });
+  }
+
+  async function bilibiliProgressive(view) {
+    const id = view?.bvid || bilibiliVideoId();
+    const cid = view?.cid;
+    if (!id || !cid) return null;
+    try {
+      const params = new URLSearchParams({
+        [id.toLowerCase().startsWith("bv") ? "bvid" : "avid"]: id.replace(/^av/i, ""),
+        cid: String(cid),
+        qn: "80",
+        fnver: "0",
+        fnval: "1",
+        fourk: "1",
+        high_quality: "1",
+        platform: "pc",
+        try_look: "1"
+      });
+      const response = await fetch(`https://api.bilibili.com/x/player/playurl?${params.toString()}`, {
+        credentials: "include",
+        cache: "no-store",
+        signal:
+          typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(12000)
+            : undefined
+      });
+      if (!response.ok) return null;
+      const payload = await response.json();
+      const urls = bilibiliDirectUrls(payload);
+      if (urls.length) return { urls, payload };
+      if (Number(payload?.code) === -101) return { needLogin: true, payload };
+      return { urls: [], payload };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function collectBilibili() {
+    await waitFor(() => bilibiliState()?.videoData || window.__playinfo__ || meta("og:title"), 15000);
+    const id = bilibiliVideoId();
+    let view = bilibiliViewFromState(id);
+    if (!view) view = await bilibiliViewFromApi(id);
+    if (!view) {
+      const pageText = String(document.body?.innerText || "");
+      if (/视频不存在|稿件不可见|已删除|404/.test(pageText)) {
+        throw new Error("这个 Bilibili 视频不存在、已删除或不可见");
+      }
+      return { needLogin: true, error: "没有读到 Bilibili 视频信息，请先登录后再试" };
+    }
+
+    let direct = bilibiliDirectUrls(window.__playinfo__);
+    let progressive = null;
+    if (!direct.length) {
+      progressive = await bilibiliProgressive(view);
+      direct = progressive?.urls || [];
+    }
+    let videoUrls = direct;
+    let videoNote = "";
+    if (!videoUrls.length) {
+      videoUrls = bilibiliDashUrls(window.__playinfo__);
+      if (videoUrls.length) {
+        videoNote = "Bilibili 只返回了音视频分离的 DASH 流，扩展无法合并，ZIP 中的视频可能是无声画面";
+      }
+    }
+    if (!videoUrls.length && progressive?.needLogin) {
+      return { needLogin: true, error: "Bilibili 要求登录后才能获取视频地址" };
+    }
+    if (!videoUrls.length) {
+      const pageText = String(document.body?.innerText || "");
+      if (/登录|log in|sign in/i.test(pageText)) {
+        return { needLogin: true, error: "这个 Bilibili 视频需要先登录后才能观看" };
+      }
+      throw new Error("没有读到 Bilibili 视频地址，可能需要登录或账号没有观看权限");
+    }
+
+    const owner = view.owner || {};
+    const body = pickText(view.desc, meta("og:description"));
+    const title = pickText(view.title, meta("og:title"), "Bilibili 视频");
+    const poster = abs(view.pic || meta("og:image"));
+    const notes = videoNote ? [videoNote] : [];
+
+    return {
+      kind: "video",
+      title,
+      author: owner.name || "",
+      authorUrl: owner.mid ? `https://space.bilibili.com/${owner.mid}` : "",
+      publishedAt: isoTime(view.pubdate || ""),
+      text: body,
+      markdown: escapeLeadingHash(body),
+      images: [],
+      videos: [
+        {
+          url: videoUrls[0],
+          fallbacks: videoUrls.slice(1),
+          kind: "video",
+          poster,
+          note: videoNote
+        }
+      ],
+      notes,
+      loggedOut: false
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 通用网页                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function collectGeneric() {
+    const title = meta("og:title") || textOf("h1") || document.title;
+    const root =
+      $("article") ||
+      $("main") ||
+      $('[role="main"]') ||
+      (() => {
+        // 选正文段落最多的容器
+        let best = null;
+        let bestLen = 0;
+        $$("div,section").forEach((el) => {
+          const len = $$("p", el).reduce((sum, p) => sum + (p.innerText || "").length, 0);
+          if (len > bestLen) {
+            bestLen = len;
+            best = el;
+          }
+        });
+        return best || document.body;
+      })();
+
+    const markdown = cleanMarkdown(blockMd(root));
+    const images = mdImages(markdown).map((img) => ({ url: img.url, alt: img.alt }));
+    return {
+      kind: "article",
+      title,
+      author: meta("author") || meta("og:site_name") || hostOf(location.href),
+      authorUrl: location.origin,
+      publishedAt: meta("article:published_time") || "",
+      text: textFromMarkdown(markdown),
+      markdown,
+      videos: [],
+      extras: { images }
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 收尾                                                                */
+  /* ------------------------------------------------------------------ */
+
+  function normalize(data, platform, url) {
+    if (data && data.needLogin) {
+      return {
+        ok: false,
+        platform,
+        needLogin: true,
+        error: String(data.error || "这个页面需要先登录，登录后再下载")
+      };
+    }
+    const markdown = cleanMarkdown(data.markdown || "");
+    let images = mdImages(markdown);
+    if (!images.length && data.extras && Array.isArray(data.extras.images)) {
+      images = data.extras.images.filter((img) => img && img.url);
+    }
+    // 图文类：markdown 里只有图，正文从 text 补
+    const text = String(data.text || textFromMarkdown(markdown)).trim();
+
+    const hasVideo = (data.videos || []).some((video) => video && (video.url || video.poster));
+    if (!markdown && !text && !images.length && !hasVideo) {
+      return {
+        ok: false,
+        platform,
+        needLogin: !!data.loggedOut,
+        error: data.loggedOut
+          ? "这个平台上没有读到内容，可能需要在浏览器里先登录"
+          : "没有在这个页面里读到正文"
+      };
+    }
+
+    const imagesOut = images.map((img, i) => ({
+      url: img.url,
+      alt: img.alt || "",
+      order: i
+    }));
+
+    return {
+      ok: true,
+      platform,
+      kind: data.kind || "article",
+      url: url.split("#")[0],
+      canonicalUrl: abs(meta("og:url")) || url.split("#")[0],
+      title: String(data.title || "").trim() || text.slice(0, 40) || "未命名采集",
+      author: String(data.author || "").trim(),
+      authorUrl: data.authorUrl || "",
+      publishedAt: data.publishedAt || "",
+      text,
+      markdown,
+      images: imagesOut,
+      videos: (data.videos || []).filter((v) => v && (v.url || v.poster)),
+      extras: data.extras || {},
+      notes: Array.isArray(data.notes) ? data.notes.map(String).filter(Boolean) : [],
+      loggedOut: !!data.loggedOut,
+      collectedAt: Date.now(),
+      collector: VERSION
+    };
+  }
+})();

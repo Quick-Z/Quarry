@@ -1,0 +1,9 @@
+.DS_Store
+.AppleDouble
+.LSOverride
+*.zip
+*.crx
+*.pem
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,266 @@
+[
+  {
+    "id": 1,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://mp.weixin.qq.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||qpic.cn/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.xiaohongshu.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||xhscdn.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 3,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.instagram.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||cdninstagram.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 4,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.facebook.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||fbcdn.net/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 5,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://x.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||twimg.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 6,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.pinterest.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||pinimg.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 7,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.tiktok.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||tiktokcdn.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 8,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.tiktok.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||tiktokcdn-us.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 9,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.tiktok.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||tiktokv.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 10,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.tiktok.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||ibytedtos.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 11,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.douyin.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||douyinvod.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 12,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.douyin.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||aweme.snssdk.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 13,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.douyin.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||douyinpic.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 14,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.douyin.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||douyinstatic.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 15,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.douyin.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||byteimg.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 16,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.kuaishou.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||kwaicdn.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 17,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.kuaishou.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||ksyun.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 18,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.bilibili.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||bilivideo.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 19,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.bilibili.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||bilivideo.cn/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 20,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.bilibili.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||hdslb.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 21,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.bilibili.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||biliimg.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "image", "other"]
+    }
+  },
+  {
+    "id": 22,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [{ "header": "Referer", "operation": "set", "value": "https://www.youtube.com/" }]
+    },
+    "condition": {
+      "urlFilter": "||googlevideo.com/",
+      "resourceTypes": ["xmlhttprequest", "media", "other"]
+    }
+  }
+]

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>下载设置 · Quarry</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <header class="site-head">
+      <div class="brand">
+        <span class="brand-mark">Quarry</span>
+      </div>
+      <button id="btn-folder" class="head-action" type="button">打开下载文件夹</button>
+    </header>
+
+    <main class="page">
+      <section class="hero">
+        <p class="eyebrow">DOWNLOAD SETTINGS</p>
+        <h1>下载设置</h1>
+        <p class="hero-lead">决定哪些平台的信息流里显示「下载」按钮。</p>
+      </section>
+
+      <section class="card" aria-labelledby="inline-title">
+        <div class="card-head">
+          <div>
+            <h2 id="inline-title">页面内按钮</h2>
+            <p>鼠标移到帖子上时，在右上角显示快捷下载入口。关闭后，已经打开的页面也会立即收起。</p>
+          </div>
+          <span id="inline-summary" class="summary" aria-live="polite">读取中…</span>
+        </div>
+        <ul id="inline-platform-list" class="platform-list" aria-busy="true"></ul>
+      </section>
+    </main>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

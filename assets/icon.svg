@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2d2c28"/>
+      <stop offset="1" stop-color="#171715"/>
+    </linearGradient>
+    <linearGradient id="bee" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f0c96b"/>
+      <stop offset="1" stop-color="#d69a32"/>
+    </linearGradient>
+    <clipPath id="bodyClip">
+      <ellipse cx="256" cy="316" rx="112" ry="148"/>
+    </clipPath>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+
+  <!-- 翅膀先画，压在身体后面 -->
+  <g fill="#f5f0e6" opacity=".94">
+    <ellipse cx="160" cy="226" rx="98" ry="54" transform="rotate(24 160 226)"/>
+    <ellipse cx="352" cy="226" rx="98" ry="54" transform="rotate(-24 352 226)"/>
+  </g>
+
+  <!-- 触角 -->
+  <g fill="none" stroke="#f0c96b" stroke-width="24" stroke-linecap="round">
+    <path d="M218 116C188 88 174 64 173 37"/>
+    <path d="M294 116C324 88 338 64 339 37"/>
+  </g>
+
+  <!-- 身体与蜜蜂条纹 -->
+  <ellipse cx="256" cy="316" rx="112" ry="148" fill="url(#bee)"/>
+  <g clip-path="url(#bodyClip)" fill="#23221f">
+    <rect x="120" y="278" width="272" height="34" rx="17"/>
+    <rect x="120" y="360" width="272" height="34" rx="17"/>
+  </g>
+
+  <!-- 头、眼睛和六条腿 -->
+  <circle cx="256" cy="154" r="62" fill="#f0c96b"/>
+  <circle cx="234" cy="146" r="10" fill="#23221f"/>
+  <circle cx="278" cy="146" r="10" fill="#23221f"/>
+  <g fill="none" stroke="#f5f0e6" stroke-width="24" stroke-linecap="round">
+    <path d="M158 282C128 274 105 282 86 300"/>
+    <path d="M354 282C384 274 407 282 426 300"/>
+    <path d="M148 365C116 370 96 388 84 414"/>
+    <path d="M364 365C396 370 416 388 428 414"/>
+  </g>
+</svg>

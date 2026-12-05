@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Quarry 下载器</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="pop-head">
+      <div class="pop-brand" aria-label="Quarry 下载器">
+        <span class="pop-mark">Quarry</span>
+        <span class="pop-sub">下载器</span>
+      </div>
+      <button id="btn-settings" class="pop-icon" type="button" title="设置" aria-label="设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+      </button>
+    </header>
+
+    <div class="paste paste-main">
+      <div class="paste-box">
+        <span class="paste-ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.5 13.5a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 0 0-5.7-5.7l-1 1"/>
+            <path d="M13.5 10.5a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 0 0 5.7 5.7l1-1"/>
+          </svg>
+        </span>
+        <input
+          id="url-input"
+          class="paste-input"
+          type="text"
+          spellcheck="false"
+          autocomplete="off"
+          aria-label="帖子链接"
+          aria-describedby="paste-note"
+          placeholder="粘贴帖子地址，或整段分享文案"
+        />
+        <button id="btn-download-url" class="paste-go" type="button" disabled aria-describedby="paste-note">下载</button>
+      </div>
+      <div id="paste-progress" class="progress paste-progress hidden">
+        <div id="paste-bar" class="ink-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="链接下载进度">
+          <span id="paste-fill" class="is-live"></span>
+        </div>
+        <div class="progress-meta">
+          <span id="paste-label">打开页面…</span>
+          <button id="btn-paste-cancel" class="pop-link" type="button">取消</button>
+        </div>
+      </div>
+      <p id="paste-note" class="paste-note hidden" role="status" aria-live="polite"></p>
+      <div id="paste-done" class="done-bar hidden" role="status" aria-live="polite">
+        <span class="done-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m6.5 12.5 3.5 3.5 7.5-8"/>
+          </svg>
+        </span>
+        <span id="paste-done-text" class="done-text"></span>
+        <button id="btn-paste-folder" class="folder-btn" type="button">打开下载文件夹</button>
+      </div>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
