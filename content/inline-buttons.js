@@ -25,6 +25,7 @@
 
   function hostPlatform() {
     const host = location.hostname.toLowerCase();
+    if (host === "mp.weixin.qq.com") return "wechat";
     if (host.endsWith("instagram.com")) return "instagram";
     if (host.endsWith("xiaohongshu.com")) return "xhs";
     if (host === "x.com" || host.endsWith(".x.com") || host.endsWith("twitter.com")) return "x";
@@ -215,6 +216,7 @@
   }
 
   function instagramPostUrl(node) {
+    if (node.__quarryDetailPost) return location.href.split("#")[0];
     const time = node.querySelector("time");
     const fromTime = time && absoluteAnchor(time.closest("a[href]"), node, /(^|\.)instagram\.com$/, /^\/(?:p|reel|tv)\/[A-Za-z0-9_-]+/);
     if (fromTime) return `https://www.instagram.com${fromTime.pathname.match(/^\/(?:p|reel|tv)\/[A-Za-z0-9_-]+/)[0]}/`;
@@ -307,10 +309,21 @@
   }
 
   function douyinPostUrl(node) {
-    if (node.__quarryDetailPost) return location.href.split("?")[0].split("#")[0];
-    for (const a of node.querySelectorAll('a[href*="/video/"], a[href*="/note/"], a[href*="/slides/"]')) {
+    if (node.__quarryDetailPost) {
+      const modalId = new URLSearchParams(location.search).get("modal_id") || "";
+      const pathId = (location.pathname.match(/\/(?:video|note|slides)\/(\d{8,})/) || [])[1] || "";
+      const id = pathId || modalId;
+      return id ? `https://www.douyin.com/video/${id}` : location.href.split("?")[0].split("#")[0];
+    }
+    const links = [...node.querySelectorAll('[href*="/video/"], [href*="/note/"], [href*="/slides/"]')];
+    if (node.matches('[href*="/video/"], [href*="/note/"], [href*="/slides/"]')) links.unshift(node);
+    for (const a of links) {
       const u = absoluteAnchor(a, node, /(^|\.)douyin\.com$/, /^\/(?:video|note|slides)\/\d{8,}/);
-      if (u) return `https://www.douyin.com${u.pathname}/`;
+      if (u) {
+        const kind = u.pathname.split("/")[1];
+        const id = u.pathname.match(/^\/(?:video|note|slides)\/(\d{8,})/)[1];
+        return `https://www.douyin.com/${kind}/${id}`;
+      }
     }
     return "";
   }
@@ -512,18 +525,27 @@
 
   function douyinContainers() {
     const nodes = [];
-    if (/\/(?:video|note|slides)\/\d{8,}/.test(location.pathname)) {
+    const modalId = new URLSearchParams(location.search).get("modal_id") || "";
+    if (/\/(?:video|note|slides)\/\d{8,}/.test(location.pathname) || /^\d{8,}$/.test(modalId)) {
+      const active =
+        document.querySelector('[data-e2e="feed-active-video"], #sliderVideo') ||
+        document.querySelector('[data-e2e="modal-video-container"]');
       const video = document.querySelector("video");
       const detail =
+        active ||
         document.querySelector(
           '[data-e2e="video-detail"], [data-e2e="detail-video"], [data-e2e="video-player"], .xg-video-container'
-        ) || video?.parentElement;
+        ) ||
+        video?.parentElement;
       markDetail(nodes, detail?.closest("article") || detail);
     }
     document
-      .querySelectorAll('a[href*="/video/"], a[href*="/note/"], a[href*="/slides/"]')
+      .querySelectorAll('[href*="/video/"], [href*="/note/"], [href*="/slides/"]')
       .forEach((a) => {
-        const box = a.closest("li, article, [data-e2e*='item'], div[class*='video-card']") || a.parentElement;
+        const box =
+          a.closest(
+            'li, article, [data-e2e="feed-item"], [data-e2e*="item"], div[class*="videoCard"], div[class*="video-card"], div[class*="feed-item"]'
+          ) || a;
         if (box) nodes.push(box);
       });
     return outermost(nodes);
@@ -563,8 +585,30 @@
     return outermost(nodes);
   }
 
+  function instagramContainers() {
+    if (/^\/(?:p|reel|tv)\/[A-Za-z0-9_-]+/.test(location.pathname)) {
+      const nodes = [];
+      const detail =
+        document.querySelector("article") ||
+        document.querySelector('div[role="dialog"]') ||
+        document.querySelector("main");
+      markDetail(nodes, detail);
+      return outermost(nodes);
+    }
+    return outermost(document.querySelectorAll("article"));
+  }
+
+  function wechatContainers() {
+    const nodes = [];
+    if (/^\/s(?:\/|$)/.test(location.pathname)) {
+      markDetail(nodes, document.querySelector("#js_content, .rich_media_content, #js_article"));
+    }
+    return outermost(nodes);
+  }
+
   const CONFIG = {
-    instagram: { top: 64, containers: () => outermost(document.querySelectorAll("article")), postUrlOf: instagramPostUrl },
+    wechat: { top: 10, containers: wechatContainers, postUrlOf: () => location.href.split("#")[0] },
+    instagram: { top: 64, containers: instagramContainers, postUrlOf: instagramPostUrl },
     xhs: { top: 8, containers: xhsContainers, postUrlOf: xhsPostUrl },
     x: {
       top: 54,

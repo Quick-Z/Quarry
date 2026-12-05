@@ -179,6 +179,7 @@
     },
     {
       "matches": [
+        "https://mp.weixin.qq.com/*",
         "https://www.instagram.com/*",
         "https://*.instagram.com/*",
         "https://www.xiaohongshu.com/*",

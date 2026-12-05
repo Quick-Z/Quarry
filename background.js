@@ -23,6 +23,7 @@ const DOWNLOAD_STALE = 5 * 60 * 1000;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const INLINE_SETTINGS_KEY = "quarry:inline-platforms";
 const INLINE_PLATFORMS = new Set([
+  "wechat",
   "instagram",
   "xhs",
   "x",
@@ -38,6 +39,7 @@ const INLINE_KEEPALIVE_MS = 20000;
 const OFFSCREEN_PATH = "app/offscreen.html";
 const OFFSCREEN_CHANNEL = "quarry-offscreen-download";
 const INLINE_TAB_MATCHES = {
+  wechat: ["https://mp.weixin.qq.com/*"],
   instagram: ["https://www.instagram.com/*", "https://*.instagram.com/*"],
   xhs: ["https://www.xiaohongshu.com/*", "https://*.xiaohongshu.com/*"],
   x: ["https://x.com/*", "https://*.x.com/*", "https://twitter.com/*", "https://*.twitter.com/*"],
@@ -1122,6 +1124,7 @@ chrome.runtime.onInstalled.addListener(async () => {
     if (!stored[INLINE_SETTINGS_KEY]) {
       await chrome.storage.local.set({
         [INLINE_SETTINGS_KEY]: {
+          wechat: true,
           instagram: true,
           xhs: true,
           x: true,

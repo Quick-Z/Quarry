@@ -8,6 +8,11 @@ const INLINE_KEY = "quarry:inline-platforms";
 
 const PLATFORMS = [
   {
+    id: "wechat",
+    name: "微信公众号",
+    desc: "文章页显示快捷下载按钮。"
+  },
+  {
     id: "instagram",
     name: "Instagram",
     desc: "首页、探索、帖子与 Reel 的右上角显示「下载」。"
