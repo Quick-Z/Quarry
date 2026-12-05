@@ -4,6 +4,8 @@
 *.zip
 *.crx
 *.pem
+# 打包输出
+/dist/
 .vscode/
 .idea/
 *.swp

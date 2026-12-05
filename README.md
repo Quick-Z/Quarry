@@ -56,6 +56,16 @@ meta.json
 
 `post.md` 保留正文，并把成功下载的图片替换为 ZIP 内的相对路径；`meta.json` 记录作者、原帖、平台、下载时间和文件列表。即使帖子里没有图片或视频，也会生成包含 `post.md`、`meta.json` 的 ZIP。
 
+## 打包
+
+发布包统一输出到 `dist/`，不要放在仓库根目录：
+
+```bash
+./scripts/package.sh
+```
+
+脚本会读取 `manifest.json` 的版本号，生成 `dist/Quarry-<版本>.zip`。`dist/` 已在 `.gitignore` 中忽略。
+
 ## 权限
 
 Quarry 只请求完成下载所需的能力：
@@ -84,4 +94,6 @@ content/   页面采集器、消息桥、信息流按钮
 shared/    采集引擎、平台定义、ZIP、消息校验
 rules/     媒体 CDN Referer 会话规则
 assets/    扩展图标
+scripts/   打包脚本，输出到 dist/
+dist/      本地打包输出（已被 .gitignore 忽略）
 ```
