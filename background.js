@@ -420,15 +420,25 @@ async function restoreDownloads() {
 /* 下载工具                                                            */
 /* ------------------------------------------------------------------ */
 
-function safeSegment(text, fallback = "网页") {
+/**
+ * 把标题变成可以安全落盘的文件名。
+ * Chrome 的 downloads API 会拒绝控制字符、格式字符（零宽空格、ZWJ、双向控制等）
+ * 以及被截断的代理项（emoji 被 slice 切开时产生），这些都会报 “Invalid filename”。
+ */
+function filenameText(text, maxLength) {
   let clean = String(text || "")
-    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_")
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}]+/gu, "")
+    .replace(/[\\/:*?"<>|]+/g, "_")
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/^\.+/, "")
-    .replace(/[. ]+$/g, "")
-    .slice(0, 40)
-    .trim();
+    .replace(/^\.+/, "");
+  // 按码点截断，避免把 emoji 的代理对切成孤立代理
+  clean = [...clean].slice(0, maxLength).join("");
+  return clean.replace(/[. ]+$/g, "").trim();
+}
+
+function safeSegment(text, fallback = "网页") {
+  let clean = filenameText(text, 40);
   if (!clean) clean = fallback;
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(clean)) clean = `_${clean}`;
   return clean;
@@ -467,15 +477,9 @@ function downloadFolderFor(label) {
 }
 
 function zipBaseName(record) {
-  let base = String(record.title || "")
-    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^\.+/, "")
-    .replace(/[. ]+$/g, "")
-    .slice(0, 60)
-    .trim();
-  if (!base) base = String(record.author || shortcodeOf(record.url || record.canonicalUrl) || "Quarry 帖子").trim();
+  let base = filenameText(record.title, 60);
+  if (!base) base = filenameText(record.author, 60);
+  if (!base) base = filenameText(shortcodeOf(record.url || record.canonicalUrl), 60);
   if (!base) base = "Quarry 帖子";
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(base)) base = `_${base}`;
   return base;
