@@ -163,7 +163,7 @@ async function resolveTab(url, tabId) {
 /* 页面脚本                                                            */
 /* ------------------------------------------------------------------ */
 
-const COLLECTOR_VERSION = 18;
+const COLLECTOR_VERSION = 21;
 const BRIDGE_PROTOCOL = 4;
 
 async function pingBridge(tabId) {
@@ -223,7 +223,7 @@ function sendTab(tabId, message, timeout) {
   ]);
 }
 
-async function readPage(tabId) {
+async function readPage(tabId, requestedUrl) {
   if (!(await ensureBridge(tabId))) {
     const error = new Error("这个页面读不了，可能不是普通网页，或者需要先登录");
     error.needLogin = true;
@@ -236,7 +236,7 @@ async function readPage(tabId) {
       if (!keys) throw new Error("页面里的采集脚本没有响应");
       const res = await sendTab(
         tabId,
-        { type: "quarry:collect", keys: { req: keys.req, reply: keys.reply } },
+        { type: "quarry:collect", keys: { req: keys.req, reply: keys.reply }, url: requestedUrl },
         READ_TIMEOUT
       );
       if (res && res.unarmed) {
@@ -728,7 +728,7 @@ export async function collectUrl(url, options = {}) {
     }
 
     onProgress({ step: "read", label: "读取页面内容", ratio: 0.2 });
-    let res = await readPage(tab.id);
+    let res = await readPage(tab.id, url);
     if (!res || !res.ok) {
       const error = new Error((res && res.error) || "没读到内容");
       error.needLogin = !!(res && res.needLogin);
