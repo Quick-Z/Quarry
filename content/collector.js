@@ -5,10 +5,11 @@
  * 跑在 MAIN world，所以能读到小红书 / 公众号页面自己的全局数据；
  * 结果通过 window.postMessage 交给隔离世界的 collect-bridge.js，再由它送回扩展。
  *
- * 不写任何东西回页面，不点关注、不点赞；只有 Instagram 多图会点「下一张」把图翻完。
+ * 不写任何东西回页面，不点关注、不点赞，也不点轮播「下一张」；
+ * 多图/视频一律从页面内嵌 JSON 或平台接口一次拿全。
  */
 (() => {
-  const VERSION = 21;
+  const VERSION = 22;
   // S5 / S6：版本号和 teardown 不再挂在 window 上（页面可写、可零成本识别），也不再替换全局 postMessage。
   // 改成私有探测事件：已有实例在捕获阶段回 { version, teardown } 并拦下事件。
   // 版本一样或更新就跳过；旧的先摘掉监听再装新的，老标签页不用刷新也能用上新采集器（后台按版本号补注入）。
@@ -837,71 +838,225 @@
     return "";
   }
 
-  function igPostJson() {
-    const code = igPostCode();
-    const scripts = $$('script[type="application/json"]').filter((s) => /image_versions2/.test(s.textContent || ""));
-    if (!scripts.length) return null;
+  /** 从 __additionalDataLoaded('/p/.../', {...}) 这类脚本调用里抠出 JSON */
+  function igJsonFromCall(text, marker) {
+    const index = text.indexOf(marker);
+    if (index < 0) return null;
+    const start = text.indexOf("{", index);
+    if (start < 0) return null;
+    let depth = 0;
+    let quote = "";
+    let escape = false;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote) {
+        if (escape) escape = false;
+        else if (ch === "\\") escape = true;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            return JSON.parse(text.slice(start, i + 1));
+          } catch (e) {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
 
+  /**
+   * Instagram 的完整资源在页面内嵌 JSON 或 __additionalData 里：
+   * REST 形状用 image_versions2 / carousel_media / video_versions，
+   * GraphQL 形状用 shortcode_media / edge_sidecar_to_children / display_resources。
+   * 两种都按帖子 shortcode 取，不再依赖当前显示的是第几张。
+   */
+  function igJsonSources() {
+    const sources = [];
+    const add = (value) => {
+      if (value && typeof value === "object") sources.push(value);
+    };
+    add(window.__additionalData);
+    add(jsonFromAssignment("__additionalData"));
+    add(window._sharedData);
+    add(jsonFromAssignment("_sharedData"));
+    add(window.__initialData);
+    add(window.__INITIAL_STATE__);
+    for (const script of $$("script")) {
+      const text = script.textContent || "";
+      if (
+        !/image_versions2|shortcode_media|edge_sidecar_to_children|xdt_api__v1__media__shortcode__web_info/.test(
+          text
+        )
+      ) {
+        continue;
+      }
+      const parsed = parseJson(text);
+      if (parsed) sources.push(parsed);
+      for (const marker of ["__additionalDataLoaded", "__additionalData"]) {
+        const call = igJsonFromCall(text, marker);
+        if (call) sources.push(call);
+      }
+    }
+    return sources;
+  }
+
+  function igShortcodeOf(node) {
+    return String((node && (node.shortcode || node.code || node.shortCode)) || "");
+  }
+
+  function igIsMediaNode(node) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return false;
+    return Boolean(
+      (node.image_versions2 && Array.isArray(node.image_versions2.candidates)) ||
+        (Array.isArray(node.carousel_media) && node.carousel_media.length) ||
+        (node.edge_sidecar_to_children && Array.isArray(node.edge_sidecar_to_children.edges)) ||
+        (Array.isArray(node.display_resources) && (node.display_url || node.is_video)) ||
+        node.display_url ||
+        (Array.isArray(node.video_versions) && node.video_versions.length) ||
+        node.video_url
+    );
+  }
+
+  function igFindMediaNode(code) {
     let hit = null;
     const visit = (node, depth) => {
       if (hit || !node || typeof node !== "object" || depth > 80) return;
       if (Array.isArray(node)) {
-        node.forEach((v) => visit(v, depth + 1));
+        node.forEach((value) => visit(value, depth + 1));
         return;
       }
-      if (node.image_versions2 && Array.isArray(node.image_versions2.candidates)) {
-        if (!code || node.code === code || node.shortcode === code) {
-          hit = node;
+      if (igShortcodeOf(node) === code && igIsMediaNode(node)) {
+        hit = node;
+        return;
+      }
+      if (node.shortcode_media && igShortcodeOf(node.shortcode_media) === code) {
+        hit = node.shortcode_media;
+        return;
+      }
+      if (node.xdt_shortcode_media && igShortcodeOf(node.xdt_shortcode_media) === code) {
+        hit = node.xdt_shortcode_media;
+        return;
+      }
+      if (Array.isArray(node.items)) {
+        const item = node.items.find((value) => igShortcodeOf(value) === code && igIsMediaNode(value));
+        if (item) {
+          hit = item;
           return;
         }
       }
-      Object.keys(node).forEach((k) => visit(node[k], depth + 1));
+      Object.keys(node).forEach((key) => visit(node[key], depth + 1));
     };
-
-    for (const s of scripts) {
-      try {
-        visit(JSON.parse(s.textContent || ""), 0);
-      } catch (e) {
-        /* 不是纯 JSON 的脚本跳过 */
-      }
+    for (const source of igJsonSources()) {
+      visit(source, 0);
       if (hit) break;
     }
     return hit;
   }
 
-  function igFromPostJson() {
-    const media = igPostJson();
-    if (!media) return null;
+  function igRestImage(node) {
+    const pick = igCandidatesPick(node && node.image_versions2 && node.image_versions2.candidates);
+    if (!pick || !pick.url) return null;
+    return { url: abs(pick.url), width: Number(pick.width) || 0, height: Number(pick.height) || 0 };
+  }
 
-    const slides =
-      Array.isArray(media.carousel_media) && media.carousel_media.length ? media.carousel_media : [media];
+  function igGraphqlImage(node) {
+    const resources = Array.isArray(node && node.display_resources) ? [...node.display_resources] : [];
+    resources.sort(
+      (a, b) =>
+        (Number(b && b.width) || 0) * (Number(b && b.height) || 0) -
+        (Number(a && a.width) || 0) * (Number(a && a.height) || 0)
+    );
+    const best = resources[0];
+    const url = abs((best && best.src) || (node && node.display_url) || "");
+    if (!url) return null;
+    return { url, width: Number(best && best.width) || 0, height: Number(best && best.height) || 0 };
+  }
+
+  function igSlideMedia(node) {
     const images = [];
     const videos = [];
-    const seen = new Set();
-
-    for (const m of slides) {
-      if (!m || !m.image_versions2) continue;
-      const pick = igCandidatesPick(m.image_versions2.candidates);
-      const poster = pick ? abs(pick.url) : "";
-      const video = Array.isArray(m.video_versions) ? m.video_versions.find((v) => v && v.url) : null;
-      if (video) {
-        // 视频这一页只留封面，不塞进图片列表
-        videos.push({ url: abs(video.url), kind: "video", poster, note: "" });
-        continue;
-      }
-      if (!poster) continue;
-      const key = poster.split("?")[0];
-      if (seen.has(key)) continue;
-      seen.add(key);
-      images.push({ url: poster, alt: "" });
+    let slides = [node];
+    const edges = node.edge_sidecar_to_children && node.edge_sidecar_to_children.edges;
+    if (Array.isArray(edges) && edges.length) {
+      slides = edges.map((edge) => edge && edge.node).filter(Boolean);
+    } else if (Array.isArray(node.carousel_media) && node.carousel_media.length) {
+      slides = node.carousel_media;
     }
 
-    const caption = String((media.caption && media.caption.text) || "").trim();
+    for (const child of slides) {
+      const image = igRestImage(child) || igGraphqlImage(child);
+      const videoVersions = Array.isArray(child && child.video_versions)
+        ? [...child.video_versions].filter((item) => item && item.url)
+        : [];
+      videoVersions.sort(
+        (a, b) =>
+          (Number(b.width) || 0) * (Number(b.height) || 0) -
+          (Number(a.width) || 0) * (Number(a.height) || 0)
+      );
+      const videoUrl = abs((videoVersions[0] && videoVersions[0].url) || (child && child.video_url) || "");
+      if (videoUrl) {
+        videos.push({ url: videoUrl, kind: "video", poster: image ? image.url : "", note: "" });
+      } else if (image) {
+        images.push({ url: image.url, width: image.width, height: image.height, alt: "" });
+      }
+    }
+    return { images, videos };
+  }
+
+  function igFromPostJson() {
+    const code = igPostCode();
+    if (!code) return null;
+    const media = igFindMediaNode(code);
+    if (!media) return null;
+
+    // 帖子标称是多图、但 JSON 只给了一个 media 时，说明拿到的是残缺数据；
+    // 宁可交给后面的报错路径，也不要只下当前这一张。
+    const expectedSlides = Number(media.carousel_media_count || media.media_count || 0);
+    const hasCarouselData =
+      (Array.isArray(media.carousel_media) && media.carousel_media.length > 1) ||
+      (media.edge_sidecar_to_children &&
+        Array.isArray(media.edge_sidecar_to_children.edges) &&
+        media.edge_sidecar_to_children.edges.length > 1);
+    if (expectedSlides > 1 && !hasCarouselData) return null;
+
+    const { images: rawImages, videos } = igSlideMedia(media);
+    const images = [];
+    const seen = new Set();
+    for (const image of rawImages) {
+      const key = image.url.split("?")[0];
+      if (!image.url || seen.has(key)) continue;
+      seen.add(key);
+      images.push({ url: image.url, alt: "" });
+    }
+
+    const caption = String(
+      (media.caption && media.caption.text) ||
+        (media.edge_media_to_caption &&
+          media.edge_media_to_caption.edges &&
+          media.edge_media_to_caption.edges[0] &&
+          media.edge_media_to_caption.edges[0].node &&
+          media.edge_media_to_caption.edges[0].node.text) ||
+        media.title ||
+        ""
+    ).trim();
     const user = (media.owner && media.owner.username) || (media.user && media.user.username) || "";
-    const takenAt = media.taken_at ? new Date(media.taken_at * 1000).toISOString() : "";
+    const taken = Number(media.taken_at || media.taken_at_timestamp || 0);
+    const takenAt = taken ? new Date(taken * 1000).toISOString() : "";
     const markdown = cleanMarkdown(
       [escapeLeadingHash(caption), imagesToMarkdown(images)].filter(Boolean).join("\n\n")
     );
+
+    if (!images.length && !videos.length) return null;
 
     return {
       kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
@@ -1013,16 +1168,17 @@
         images.push({ url, w: img.naturalWidth, h: img.naturalHeight, alt });
       });
     };
-    grab();
-
-    // 多图：点「下一张」把每一张都读一遍，最多 10 次
-    for (let i = 0; i < 10; i += 1) {
-      const next = $$("button", art).find((b) => /^(Next|下一步|下一张|Ver seguinte)$/i.test(b.getAttribute("aria-label") || ""));
-      if (!next) break;
-      next.click();
-      await sleep(650);
-      grab();
+    // 不再点「下一张」：那会把下载范围限制在当前显示的第 N 张之后。
+    // 多图必须由上面的 JSON 路径一次拿全；JSON 读不到时宁可报错，也不下残缺的一组。
+    const carousel = $$("button", art).find((b) =>
+      /^(Next|Previous|下一步|下一张|上一张|上一步|Ver seguinte|Anterior)$/i.test(
+        b.getAttribute("aria-label") || ""
+      )
+    );
+    if (carousel) {
+      throw new Error("没读到这条帖子的完整图片列表，刷新页面再试");
     }
+    grab();
 
     const caption = textOf("h1", art) || meta("og:description");
     const authorLink = $('header a[href^="/"]', art);

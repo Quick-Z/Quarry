@@ -163,7 +163,7 @@ async function resolveTab(url, tabId) {
 /* 页面脚本                                                            */
 /* ------------------------------------------------------------------ */
 
-const COLLECTOR_VERSION = 21;
+const COLLECTOR_VERSION = 22;
 const BRIDGE_PROTOCOL = 4;
 
 async function pingBridge(tabId) {

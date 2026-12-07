@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Quarry",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "从公众号、小红书、Instagram、X、Facebook、Pinterest、YouTube、TikTok、抖音、快手和 Bilibili 下载帖子的原图、原视频与正文，直接打包成 ZIP。",
   "minimum_chrome_version": "111",
   "permissions": [
