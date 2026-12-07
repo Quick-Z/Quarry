@@ -5,11 +5,11 @@
  * 跑在 MAIN world，所以能读到小红书 / 公众号页面自己的全局数据；
  * 结果通过 window.postMessage 交给隔离世界的 collect-bridge.js，再由它送回扩展。
  *
- * 不写任何东西回页面，不点关注、不点赞，也不点轮播「下一张」；
- * 多图/视频一律从页面内嵌 JSON 或平台接口一次拿全。
+ * 不写任何东西回页面，不点关注、不点赞；多图/视频优先从页面内嵌 JSON
+ * 或平台接口一次拿全，只有 JSON 读不到时才在 DOM 兜底里从头到尾翻一遍轮播。
  */
 (() => {
-  const VERSION = 22;
+  const VERSION = 24;
   // S5 / S6：版本号和 teardown 不再挂在 window 上（页面可写、可零成本识别），也不再替换全局 postMessage。
   // 改成私有探测事件：已有实例在捕获阶段回 { version, teardown } 并拦下事件。
   // 版本一样或更新就跳过；旧的先摘掉监听再装新的，老标签页不用刷新也能用上新采集器（后台按版本号补注入）。
@@ -138,7 +138,9 @@
     requestedUrl = String(url || location.href);
     try {
       const platform = detectPlatform(requestedUrl);
-      const data = await withTimeout(runCollector(platform, requestedUrl), 60000);
+      // Instagram 的 DOM 兜底要逐张翻轮播，后台标签页的定时器会被钳到约 1 秒，留足时间
+      const timeout = platform === "instagram" ? 75000 : 60000;
+      const data = await withTimeout(runCollector(platform, requestedUrl), timeout);
       return normalize(data, platform, requestedUrl);
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e), platform: detectPlatform(location.href) };
@@ -838,40 +840,50 @@
     return "";
   }
 
-  /** 从 __additionalDataLoaded('/p/.../', {...}) 这类脚本调用里抠出 JSON */
-  function igJsonFromCall(text, marker) {
-    const index = text.indexOf(marker);
-    if (index < 0) return null;
-    const start = text.indexOf("{", index);
-    if (start < 0) return null;
-    let depth = 0;
-    let quote = "";
-    let escape = false;
-    for (let i = start; i < text.length; i += 1) {
-      const ch = text[i];
-      if (quote) {
-        if (escape) escape = false;
-        else if (ch === "\\") escape = true;
-        else if (ch === quote) quote = "";
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-        continue;
-      }
-      if (ch === "{") depth += 1;
-      else if (ch === "}") {
-        depth -= 1;
-        if (depth === 0) {
-          try {
-            return JSON.parse(text.slice(start, i + 1));
-          } catch (e) {
-            return null;
+  /** 从 __additionalDataLoaded('/p/.../', {...}) 这类脚本调用里抠出 JSON；同一个脚本里可能有多条 */
+  function igJsonFromCalls(text, marker) {
+    const out = [];
+    let from = 0;
+    while (from < text.length) {
+      const index = text.indexOf(marker, from);
+      if (index < 0) break;
+      from = index + marker.length;
+      const start = text.indexOf("{", from);
+      if (start < 0) break;
+      let depth = 0;
+      let quote = "";
+      let escape = false;
+      let end = -1;
+      for (let i = start; i < text.length; i += 1) {
+        const ch = text[i];
+        if (quote) {
+          if (escape) escape = false;
+          else if (ch === "\\") escape = true;
+          else if (ch === quote) quote = "";
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          continue;
+        }
+        if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            end = i;
+            break;
           }
         }
       }
+      if (end < 0) break;
+      try {
+        out.push(JSON.parse(text.slice(start, end + 1)));
+      } catch (e) {
+        /* 可能是函数定义或别的帖子的残缺 payload，继续找下一条 */
+      }
+      from = end + 1;
     }
-    return null;
+    return out;
   }
 
   /**
@@ -880,6 +892,27 @@
    * GraphQL 形状用 shortcode_media / edge_sidecar_to_children / display_resources。
    * 两种都按帖子 shortcode 取，不再依赖当前显示的是第几张。
    */
+  // 3 秒等待期间会反复扫 script；按 DOM 节点缓存解析结果，避免每 250ms 重解析几 MB JSON
+  const igScriptCache = new WeakMap();
+  function igScriptJson(script) {
+    const text = script.textContent || "";
+    if (
+      !/image_versions2|shortcode_media|edge_sidecar_to_children|xdt_api__v1__media__shortcode__web_info/.test(
+        text
+      )
+    ) {
+      return null;
+    }
+    const cached = igScriptCache.get(script);
+    if (cached && cached.text === text) return cached;
+    const entry = { text, parsed: parseJson(text), calls: [] };
+    for (const marker of ["__additionalDataLoaded", "__additionalData"]) {
+      entry.calls.push(...igJsonFromCalls(text, marker));
+    }
+    igScriptCache.set(script, entry);
+    return entry;
+  }
+
   function igJsonSources() {
     const sources = [];
     const add = (value) => {
@@ -892,20 +925,10 @@
     add(window.__initialData);
     add(window.__INITIAL_STATE__);
     for (const script of $$("script")) {
-      const text = script.textContent || "";
-      if (
-        !/image_versions2|shortcode_media|edge_sidecar_to_children|xdt_api__v1__media__shortcode__web_info/.test(
-          text
-        )
-      ) {
-        continue;
-      }
-      const parsed = parseJson(text);
-      if (parsed) sources.push(parsed);
-      for (const marker of ["__additionalDataLoaded", "__additionalData"]) {
-        const call = igJsonFromCall(text, marker);
-        if (call) sources.push(call);
-      }
+      const entry = igScriptJson(script);
+      if (!entry) continue;
+      if (entry.parsed) sources.push(entry.parsed);
+      for (const call of entry.calls) sources.push(call);
     }
     return sources;
   }
@@ -927,40 +950,91 @@
     );
   }
 
+  function igSlideStats(node) {
+    const edges =
+      node.edge_sidecar_to_children && Array.isArray(node.edge_sidecar_to_children.edges)
+        ? node.edge_sidecar_to_children.edges
+        : null;
+    const carousel = Array.isArray(node.carousel_media) ? node.carousel_media : null;
+    const expected = Number(node.carousel_media_count || node.media_count || 0) || 0;
+    const actual = carousel
+      ? carousel.length
+      : edges
+        ? edges.length
+        : node.image_versions2 || node.display_url || node.video_versions || node.video_url
+          ? 1
+          : 0;
+    const carouselShape =
+      Number(node.media_type) === 8 ||
+      carousel !== null ||
+      node.edge_sidecar_to_children != null ||
+      expected > 1;
+    const complete = actual > 0 && (!carouselShape || actual >= Math.max(2, expected));
+    return { actual, expected, carouselShape, complete };
+  }
+
   function igFindMediaNode(code) {
-    let hit = null;
+    let best = null;
+    let bestScore = -1;
+    const seen = new WeakSet();
+    let visited = 0;
+    const consider = (node) => {
+      if (!node || typeof node !== "object") return;
+      const stats = igSlideStats(node);
+      // 同一个 shortcode 可能同时出现在信息流首图、时间线计数节点和详情页完整节点里：
+      // 先按「是不是轮播」再按「是否完整、slide 数」挑最全的一份，不能拿到第一个就用。
+      const score =
+        (stats.carouselShape ? 1e9 : 0) +
+        (stats.complete ? 1e6 : 0) +
+        stats.actual * 1000 +
+        (stats.expected ? 1 : 0);
+      if (score > bestScore) {
+        best = node;
+        bestScore = score;
+      }
+    };
     const visit = (node, depth) => {
-      if (hit || !node || typeof node !== "object" || depth > 80) return;
-      if (Array.isArray(node)) {
-        node.forEach((value) => visit(value, depth + 1));
-        return;
-      }
-      if (igShortcodeOf(node) === code && igIsMediaNode(node)) {
-        hit = node;
-        return;
-      }
-      if (node.shortcode_media && igShortcodeOf(node.shortcode_media) === code) {
-        hit = node.shortcode_media;
-        return;
-      }
-      if (node.xdt_shortcode_media && igShortcodeOf(node.xdt_shortcode_media) === code) {
-        hit = node.xdt_shortcode_media;
-        return;
-      }
-      if (Array.isArray(node.items)) {
-        const item = node.items.find((value) => igShortcodeOf(value) === code && igIsMediaNode(value));
-        if (item) {
-          hit = item;
+      if (!node || typeof node !== "object" || depth > 80) return;
+      if (seen.has(node)) return;
+      seen.add(node);
+      visited += 1;
+      if (visited > 50000) return;
+      try {
+        if (Array.isArray(node)) {
+          node.forEach((value) => visit(value, depth + 1));
           return;
         }
+        if (igShortcodeOf(node) === code && igIsMediaNode(node)) {
+          consider(node);
+          return;
+        }
+        if (node.shortcode_media && igShortcodeOf(node.shortcode_media) === code) {
+          consider(node.shortcode_media);
+          return;
+        }
+        if (node.xdt_shortcode_media && igShortcodeOf(node.xdt_shortcode_media) === code) {
+          consider(node.xdt_shortcode_media);
+          return;
+        }
+        if (Array.isArray(node.items)) {
+          const item = node.items.find((value) => igShortcodeOf(value) === code && igIsMediaNode(value));
+          if (item) {
+            consider(item);
+            return;
+          }
+        }
+        Object.keys(node).forEach((key) => visit(node[key], depth + 1));
+      } catch (e) {
+        /* 页面对象里的 getter 可能抛错，跳过这一支 */
       }
-      Object.keys(node).forEach((key) => visit(node[key], depth + 1));
     };
     for (const source of igJsonSources()) {
+      // 每个来源单独给 5 万个节点的预算：某个巨大的 app-state 全局对象
+      // 不能把后面脚本里的完整 JSON 挤掉。
+      visited = 0;
       visit(source, 0);
-      if (hit) break;
     }
-    return hit;
+    return best;
   }
 
   function igRestImage(node) {
@@ -971,15 +1045,16 @@
 
   function igGraphqlImage(node) {
     const resources = Array.isArray(node && node.display_resources) ? [...node.display_resources] : [];
+    const widthOf = (value) => Number((value && (value.config_width ?? value.width)) || 0);
+    const heightOf = (value) => Number((value && (value.config_height ?? value.height)) || 0);
     resources.sort(
-      (a, b) =>
-        (Number(b && b.width) || 0) * (Number(b && b.height) || 0) -
-        (Number(a && a.width) || 0) * (Number(a && a.height) || 0)
+      (a, b) => widthOf(b) * heightOf(b) - widthOf(a) * heightOf(a)
     );
     const best = resources[0];
-    const url = abs((best && best.src) || (node && node.display_url) || "");
+    // display_url 通常就是最大尺寸；display_resources 只作为兜底
+    const url = abs((node && node.display_url) || (best && best.src) || "");
     if (!url) return null;
-    return { url, width: Number(best && best.width) || 0, height: Number(best && best.height) || 0 };
+    return { url, width: widthOf(best), height: heightOf(best) };
   }
 
   function igSlideMedia(node) {
@@ -1019,15 +1094,11 @@
     const media = igFindMediaNode(code);
     if (!media) return null;
 
-    // 帖子标称是多图、但 JSON 只给了一个 media 时，说明拿到的是残缺数据；
-    // 宁可交给后面的报错路径，也不要只下当前这一张。
-    const expectedSlides = Number(media.carousel_media_count || media.media_count || 0);
-    const hasCarouselData =
-      (Array.isArray(media.carousel_media) && media.carousel_media.length > 1) ||
-      (media.edge_sidecar_to_children &&
-        Array.isArray(media.edge_sidecar_to_children.edges) &&
-        media.edge_sidecar_to_children.edges.length > 1);
-    if (expectedSlides > 1 && !hasCarouselData) return null;
+    // 帖子标称是多图、但 JSON 只给了一部分 slides 时，说明拿到的是残缺数据；
+    // 宁可继续等完整 JSON / 走 DOM 兜底，也不要只下其中几张。
+    const stats = igSlideStats(media);
+    if (stats.carouselShape && !stats.complete) return null;
+    if (stats.expected > 1 && stats.actual < stats.expected) return null;
 
     const { images: rawImages, videos } = igSlideMedia(media);
     const images = [];
@@ -1038,6 +1109,8 @@
       seen.add(key);
       images.push({ url: image.url, alt: "" });
     }
+    // 有的 slide 既没解析出图也没解析出视频，说明这份 JSON 不完整
+    if (stats.carouselShape && images.length + videos.length < stats.actual) return null;
 
     const caption = String(
       (media.caption && media.caption.text) ||
@@ -1113,98 +1186,350 @@
     // 先读内嵌 JSON：DOM 里的 <img> 是 640×640 的方形裁切图，而且一次只有一张
     const usableJson = (data) =>
       !!data && (data.videos.length > 0 || /!\[[^\]]*\]\(https?:/.test(data.markdown));
-    let fromJson = igFromPostJson();
+    let fromJson = null;
+    try {
+      fromJson = igFromPostJson();
+    } catch (e) {
+      /* 页面 JSON 形状异常时直接走 DOM 兜底 */
+    }
     if (!usableJson(fromJson)) {
       // 页面常常先挂出 article、后补内嵌 JSON；等一小会儿再决定要不要走 DOM 兜底，
       // 否则慢一点的机器会先扫到评论区头像（Windows 上偶尔能复现）。
       fromJson = await waitFor(() => {
-        const next = igFromPostJson();
-        return usableJson(next) ? next : null;
+        try {
+          const next = igFromPostJson();
+          return usableJson(next) ? next : null;
+        } catch (e) {
+          return null;
+        }
       }, 3000, 250);
     }
     if (usableJson(fromJson)) return fromJson;
 
     const postCode = igPostCode();
     if (!postCode) throw new Error("没找到这条帖子的 shortcode，可能被重定向了");
+    const currentPostCode = () => {
+      try {
+        return (new URL(location.href).pathname.match(/\/(?:p|reel|tv)\/([A-Za-z0-9_-]+)/) || [])[1] || "";
+      } catch (e) {
+        return "";
+      }
+    };
     const arts = $$("article");
     const articleCode = (article) =>
       $$('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]', article)
         .map((a) => (String(a.getAttribute("href") || "").match(/\/(?:p|reel|tv)\/([A-Za-z0-9_-]+)/) || [])[1] || "")
         .find(Boolean) || "";
-    // SPA 弹层里 document 的第一个 article 可能是信息流里的另一条帖子
-    const art = arts.find((a) => articleCode(a) === postCode) || (arts.length === 1 ? arts[0] : null);
-    if (!art) throw new Error("没找到这条帖子，可能页面还没加载好");
+    // SPA 弹层里同一个帖子可能在信息流卡片和弹窗里各有一份；优先弹窗/可见的那份
+    const matching = arts.filter((a) => articleCode(a) === postCode);
+    const article =
+      matching.find((a) => a.closest('[role="dialog"]')) ||
+      matching.find((a) => {
+        const rect = a.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }) ||
+      matching[matching.length - 1] ||
+      (arts.length === 1 ? arts[0] : null);
+    // 2026 的 Instagram 桌面帖子页没有 <article>，直接在 main 里用可横向滚动的轮播容器；
+    // 只对 /p/ 帖子页生效，避免在 Reels/首页把别人的视频当成这条帖子。
+    let root = article;
+    if (!root && currentPostCode() === postCode && /\/p\//.test(location.pathname)) {
+      const dialog = $$('[role="dialog"]').find((node) =>
+        $$("img, video", node).some(
+          (media) => Math.max(media.getBoundingClientRect().width || 0, media.naturalWidth || 0) >= 300
+        )
+      );
+      root = dialog || $("main") || null;
+    }
+    if (!root) throw new Error("没找到这条帖子，可能页面还没加载好");
+    const rootIsArticle = Boolean(article) && root === article;
     const IG_AVATAR_ALT =
       /(头像|頭像|profile picture|profile photo|photo de profil|foto de perfil|foto do perfil|profilbild|profilfoto|foto del profilo|profil fotoğrafı|プロフィール写真|프로필 사진|фото профиля|صورة الملف الشخصي)/i;
+    const mediaHost = (url) => /(^|\.)(cdninstagram\.com|fbcdn\.net)$/i.test(hostOf(url));
+    const sameRoot = () => {
+      if (!document.contains(root)) return false;
+      // 弹层/信息流里 article 可能没有指向自己帖子的链接，这时只靠当前 URL 核对
+      if (rootIsArticle) {
+        const code = articleCode(root);
+        if (code && code !== postCode) return false;
+      }
+      const current = currentPostCode();
+      return !current || current === postCode;
+    };
     const images = [];
     const seen = new Set();
-    const grab = () => {
-      $$("img", art).forEach((img) => {
-        const url = igBest(img.currentSrc || img.getAttribute("src"));
-        if (!url || url.startsWith("data:")) return;
+    const videos = [];
+    const seenVideos = new Set();
+    const notes = [];
+    const grab = (scope = root) => {
+      if (!sameRoot()) throw new Error("页面已经跳转，请重新采集");
+      $$("img", scope).forEach((img) => {
         const alt = img.getAttribute("alt") || "";
-        if (isJunkImage(url, img.naturalWidth) || IG_AVATAR_ALT.test(alt)) return;
+        // currentSrc 在切 slide 的一瞬间可能还是上一张；src 也要一起看
+        const urls = [...new Set(
+          [img.currentSrc, img.getAttribute("src"), img.getAttribute("data-src")]
+            .map((value) => igBest(value))
+            .filter(Boolean)
+        )];
+        for (const url of urls) {
+          if (url.startsWith("data:")) continue;
+          if (!mediaHost(url) || isJunkImage(url, img.naturalWidth) || IG_AVATAR_ALT.test(alt)) continue;
 
-        // 评论区/作者头像只有 32px，正文媒体在详情页至少几百 px；
-        // 后台标签页里 rect 可能为 0，退回 naturalWidth。
-        const rect = img.getBoundingClientRect();
-        const shown = Math.max(rect.width || 0, rect.height || 0);
-        const natural = Math.max(img.naturalWidth || 0, img.naturalHeight || 0);
-        const size = shown || natural;
-        if (size > 0 && size < 200) return;
+          // 评论区/作者头像只有 32px，正文媒体在详情页至少几百 px；
+          // 后台标签页里 rect 可能为 0，退回 naturalWidth。
+          const rect = img.getBoundingClientRect();
+          const shown = Math.max(rect.width || 0, rect.height || 0);
+          const natural = Math.max(img.naturalWidth || 0, img.naturalHeight || 0);
+          const size = shown || natural;
+          if (size > 0 && size < 200) continue;
 
-        // 推荐流里的图通常包在指向别的帖子的 /p/ 链接里，只收集当前帖子的图
-        const link = img.closest('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]');
-        if (link && postCode) {
+          // 推荐流里的图通常包在指向别的帖子的 /p/ 链接里，只收集当前帖子的图
+          const link = img.closest('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]');
+          if (link && postCode) {
+            const linked = (String(link.getAttribute("href") || "").match(
+              /\/(?:p|reel|tv)\/([A-Za-z0-9_-]+)/
+            ) || [])[1] || "";
+            if (linked && linked !== postCode) continue;
+          }
+
+          const key = url.split("?")[0];
+          if (seen.has(key)) continue;
+          seen.add(key);
+          images.push({ url, w: img.naturalWidth, h: img.naturalHeight, alt });
+        }
+      });
+      $$("video", scope).forEach((video) => {
+        const url = abs(video.currentSrc || video.getAttribute("src"));
+        const poster = abs(video.getAttribute("poster"));
+        if (url && !mediaHost(url)) return;
+        const key = url || poster;
+        if (!key || seenVideos.has(key)) return;
+        seenVideos.add(key);
+        if (url) {
+          videos.push({ url, kind: "video", poster });
+        } else if (poster) {
+          videos.push({ url: "", kind: "video", poster, note: "视频地址需要登录后重新采集" });
+          const note = "轮播里有视频没能拿到直链";
+          if (!notes.includes(note)) notes.push(note);
+        }
+      });
+    };
+
+    const NEXT_LABEL =
+      /(\bnext\b|\bberikutnya\b|\bseterusnya\b|\bneste\b|\bnæste\b|下一|下张|다음|次へ|suivant|siguiente|seguinte|weiter|volgende|sonraki|avanti|далее|далі|nästa|seuraava|próximo|következő|następn|nasledn|следующ|التالي|بعدی|ถัดไป|tiếp|अगला|επόμεν|הבא|următor|další|அடுத்து|తదుపరి|susunod|পরবর্তী)/i;
+    const PREV_LABEL =
+      /(\bprev(?:ious)?\b|\bback\b|\bsebelumnya\b|\bforrige\b|\bedellinen\b|上一|前一张|上一步|이전|前へ|précédent|anterior|zurück|vorige|önceki|indietro|назад|föregående|voltar|előző|poprzedni|prejšnj|предыдущ|السابق|قبلی|ก่อนหน้า|trước|पिछला|προηγούμεν|הקודם|předchozí|முந்தைய|మునుపటి|nakaraan|পূর্ববর্তী)/i;
+    const labelOf = (node) =>
+      String(node.getAttribute("aria-label") || node.getAttribute("title") || "")
+        .replace(/[‎‏‪-‮]/g, "")
+        .trim();
+    const carouselButton = (direction) => {
+      const re = direction === "prev" ? PREV_LABEL : NEXT_LABEL;
+      const candidates = [];
+      $$('button, [role="button"], [aria-label]', root).forEach((node) => {
+        const label = labelOf(node);
+        if (!label || !re.test(label)) return;
+        if (
+          node.disabled ||
+          node.getAttribute("aria-disabled") === "true" ||
+          node.closest('[aria-disabled="true"]')
+        ) {
+          return;
+        }
+        const rect = node.getBoundingClientRect();
+        candidates.push({ node, visible: rect.width > 0 && rect.height > 0 });
+      });
+      return (candidates.find((item) => item.visible) || candidates[0] || {}).node || null;
+    };
+
+    // 整个 DOM 兜底最多 50 秒；外层 Instagram 超时 75 秒，避免超时后还在后台继续点轮播
+    const deadline = Date.now() + 50000;
+    const pause = async (ms = 450) => {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error("读取轮播超时，刷新页面再试");
+      await sleep(Math.min(ms, left));
+    };
+
+    // 新版桌面帖子页没有上一张/下一张按钮，轮播是一个横向滚动的容器。
+    // 只从「正文第一张大图」向上找滚动容器，避免把下方推荐流的横向列表当成轮播。
+    const largeMedia = () =>
+      $$("img, video", root).filter((node) => {
+        const link = node.closest('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]');
+        if (link) {
           const linked = (String(link.getAttribute("href") || "").match(
             /\/(?:p|reel|tv)\/([A-Za-z0-9_-]+)/
           ) || [])[1] || "";
-          if (linked && linked !== postCode) return;
+          if (linked && linked !== postCode) return false;
         }
+        if (IG_AVATAR_ALT.test(node.getAttribute("alt") || "")) return false;
+        const src =
+          node.currentSrc || node.getAttribute("src") || node.getAttribute("poster") || "";
+        if (!mediaHost(src)) return false;
+        const rect = node.getBoundingClientRect();
+        return (
+          Math.max(
+            rect.width || 0,
+            rect.height || 0,
+            node.naturalWidth || 0,
+            node.naturalHeight || 0
+          ) >= 300
+        );
+      });
+    const findScroller = () => {
+      const first = largeMedia()[0];
+      if (!first) return null;
+      let cur = first.parentElement;
+      for (let depth = 0; cur && cur !== root && depth < 12; depth += 1, cur = cur.parentElement) {
+        try {
+          if (cur.scrollWidth <= cur.clientWidth + 40) continue;
+          const rect = cur.getBoundingClientRect();
+          if (rect.width < 200 || rect.height < 200) continue;
+          return cur;
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      return null;
+    };
+    // main 兜底时不能直接扫整页：正文下方还有推荐流，里面有些图没有包在链接里。
+    // 只扫当前正文大图所在的 slide 容器（有滚动容器时用滚动容器）。
+    const mediaScope = () => {
+      const first = largeMedia()[0];
+      if (!first) return root;
+      return first.closest("li") || first.parentElement || root;
+    };
+    const grabTarget = () => (rootIsArticle ? root : mediaScope());
 
-        const key = url.split("?")[0];
-        if (seen.has(key)) return;
-        seen.add(key);
-        images.push({ url, w: img.naturalWidth, h: img.naturalHeight, alt });
+    let sweptScroller = false;
+    const scroller = findScroller();
+    if (scroller) {
+      const width = Math.max(
+        1,
+        Math.round(scroller.clientWidth || scroller.getBoundingClientRect().width || 0)
+      );
+      const originalLeft = scroller.scrollLeft;
+      const setLeft = (left) => {
+        scroller.scrollLeft = left;
+        try {
+          scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+        } catch (e) {
+          /* ignore */
+        }
+      };
+      try {
+        setLeft(0);
+        await pause(700);
+        grab(scroller);
+        for (let step = 0; step < 25; step += 1) {
+          const max = scroller.scrollWidth - width;
+          if (scroller.scrollLeft >= max - 2) break;
+          setLeft(Math.min(max, scroller.scrollLeft + width));
+          await pause(700);
+          grab(scroller);
+        }
+        const max = scroller.scrollWidth - width;
+        if (scroller.scrollLeft < max - 2) throw new Error("轮播没有读完，刷新页面再试");
+        const expectedFromScroll = Math.max(1, Math.round(scroller.scrollWidth / width));
+        if (expectedFromScroll > 1 && images.length + videos.length < expectedFromScroll) {
+          throw new Error("没读到这条帖子的完整图片列表，刷新页面再试");
+        }
+        sweptScroller = images.length + videos.length > 0;
+      } finally {
+        try {
+          setLeft(originalLeft);
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    }
+
+    if (!sweptScroller) {
+      if (!rootIsArticle) {
+        // 无 article 的页面只走滚动容器；没有滚动容器时不要点 main 里的“返回”等页面按钮
+        grab(grabTarget());
+      } else {
+        // 老版布局：先回到第一张，只看「上一张」按钮是否还可用，不猜图片是否变化
+        let atFirst = !carouselButton("prev");
+        for (let i = 0; i < 30 && !atFirst; i += 1) {
+          const prev = carouselButton("prev");
+          if (!prev) {
+            atFirst = true;
+            break;
+          }
+          prev.click();
+          await pause();
+          if (!sameRoot()) throw new Error("页面已经跳转，请重新采集");
+          if (!carouselButton("prev")) atFirst = true;
+        }
+        if (!atFirst) throw new Error("没读到轮播的第一张，刷新页面再试");
+
+        // 从第一张开始按顺序收；到达「下一张」消失/禁用为止
+        grab(grabTarget());
+        let atEnd = !carouselButton("next");
+        for (let i = 0; i < 30 && !atEnd; i += 1) {
+          const next = carouselButton("next");
+          if (!next) {
+            atEnd = true;
+            break;
+          }
+          next.click();
+          await pause();
+          if (!sameRoot()) throw new Error("页面已经跳转，请重新采集");
+          grab(grabTarget());
+          if (!carouselButton("next")) atEnd = true;
+        }
+        if (!atEnd) throw new Error("轮播没有读完，刷新页面再试");
+      }
+    }
+
+    // 旧版按钮布局如果本地化标签没认出来，至少要能从 slide 指示器看出这是轮播，
+    // 不能把当前一张当成整条帖子成功返回。
+    const carouselEvidence = () => {
+      const slideLabels = new Set();
+      $$("[aria-label]", root).forEach((node) => {
+        const label = labelOf(node);
+        if (label && /(slide|幻灯片|スライド|슬라이드|diapositive)/i.test(label)) slideLabels.add(label);
+      });
+      if (slideLabels.size > 1) return true;
+      return $$('[role="progressbar"]', root).some((node) => {
+        const max = Number(node.getAttribute("aria-valuemax")) || 0;
+        return max > 1 && max <= 30 && /(slide|幻灯片|スライド|슬라이드)/i.test(labelOf(node));
       });
     };
-    // 不再点「下一张」：那会把下载范围限制在当前显示的第 N 张之后。
-    // 多图必须由上面的 JSON 路径一次拿全；JSON 读不到时宁可报错，也不下残缺的一组。
-    const carousel = $$("button", art).find((b) =>
-      /^(Next|Previous|下一步|下一张|上一张|上一步|Ver seguinte|Anterior)$/i.test(
-        b.getAttribute("aria-label") || ""
-      )
+
+    const imgIndex = Number(
+      (() => {
+        try {
+          return new URL(sourceUrl()).searchParams.get("img_index") || 0;
+        } catch (e) {
+          return 0;
+        }
+      })()
     );
-    if (carousel) {
+    if (images.length + videos.length <= 1 && (imgIndex > 1 || carouselEvidence())) {
       throw new Error("没读到这条帖子的完整图片列表，刷新页面再试");
     }
-    grab();
+    if (images.length > 0 && imgIndex > images.length + videos.length) {
+      throw new Error("没读到这条帖子的完整图片列表，刷新页面再试");
+    }
 
-    const caption = textOf("h1", art) || meta("og:description");
-    const authorLink = $('header a[href^="/"]', art);
-    const author = authorLink ? authorLink.getAttribute("href").replace(/\//g, "") : "";
-    const timeEl = $("time", art);
+    const ogTitle = meta("og:title");
+    const titleCaption = (ogTitle.match(/[:：]\s*["“]([\s\S]*?)["”]\s*$/) || [])[1] || "";
+    const caption = textOf("h1", root) || titleCaption || meta("og:description") || "";
+    let authorLink = $('header a[href^="/"]', root);
+    if (!authorLink && !rootIsArticle) {
+      authorLink = $$('a[href^="/"]', root).find((a) =>
+        /^\/[A-Za-z0-9._]+\/?$/.test(String(a.getAttribute("href") || ""))
+      );
+    }
+    const metaAuthor = (ogTitle.match(/Instagram\s*(?:用户)?\s*([^:：]+?)\s*[:：]/) || [])[1] || "";
+    const linkedAuthor = authorLink
+      ? String(authorLink.getAttribute("href") || "").replace(/\//g, "")
+      : "";
+    const author = (metaAuthor.trim() || linkedAuthor).replace(/^@/, "");
+    const timeEl = $("time", root);
     const imagesMd = images.map((img) => `![](${img.url})`).join("\n\n");
     const markdown = cleanMarkdown([escapeLeadingHash(caption), imagesMd].filter(Boolean).join("\n\n"));
-
-    const videos = [];
-    const videoEl = $("video", art);
-    const videoUrl = videoEl ? abs(videoEl.currentSrc || videoEl.getAttribute("src")) : "";
-    if (videoUrl) {
-      videos.push({
-        url: videoUrl,
-        kind: "video",
-        poster: abs(videoEl.getAttribute("poster")) || (images[0] ? images[0].url : "")
-      });
-    } else if (videoEl) {
-      // blob: 播放地址不能直接下载；不要用页面全局的性能条目去猜，否则会下到别的视频
-      videos.push({
-        url: "",
-        kind: "video",
-        poster: abs(videoEl.getAttribute("poster")) || (images[0] ? images[0].url : ""),
-        note: "视频地址需要登录后重新采集"
-      });
-    }
 
     return {
       kind: videos.length ? "video" : images.length > 1 ? "gallery" : "post",
@@ -1215,6 +1540,7 @@
       text: caption,
       markdown,
       videos,
+      notes,
       loggedOut: false
     };
   }
