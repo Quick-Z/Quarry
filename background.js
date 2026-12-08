@@ -8,6 +8,7 @@
 import {
   collectUrl,
   collectableInfo,
+  credentialModesFor,
   mediaCandidates,
   fetchBinary,
   MAX_IMAGES,
@@ -21,6 +22,22 @@ const DOWNLOAD_KEY = "quarry:download-job";
 const DOWNLOAD_ALARM = "quarry-download";
 const DOWNLOAD_STALE = 5 * 60 * 1000;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const VIDEO_DOWNLOAD_MAX_MS = 6 * 60 * 60 * 1000;
+const VIDEO_DOWNLOAD_IDLE_MS = 5 * 60 * 1000;
+// 大视频直接交给 Chrome 下载到磁盘，避免把几个 G 的 ArrayBuffer 塞进 service worker。
+const VIDEO_REFERERS = {
+  wechat: "https://mp.weixin.qq.com/",
+  xhs: "https://www.xiaohongshu.com/",
+  instagram: "https://www.instagram.com/",
+  x: "https://x.com/",
+  facebook: "https://www.facebook.com/",
+  pinterest: "https://www.pinterest.com/",
+  youtube: "https://www.youtube.com/",
+  tiktok: "https://www.tiktok.com/",
+  douyin: "https://www.douyin.com/",
+  kuaishou: "https://www.kuaishou.com/",
+  bilibili: "https://www.bilibili.com/"
+};
 const INLINE_SETTINGS_KEY = "quarry:inline-platforms";
 const INLINE_PLATFORMS = new Set([
   "wechat",
@@ -485,6 +502,16 @@ function zipBaseName(record) {
   return base;
 }
 
+/** chrome.downloads 可能给重名文件加 (1)，以实际落盘路径为准 */
+function relativeDownloadPath(filename, folder) {
+  const normalized = String(filename || "").replace(/\\/g, "/");
+  const cleanFolder = String(folder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized || !cleanFolder) return "";
+  const marker = `/${cleanFolder}/`;
+  const index = normalized.lastIndexOf(marker);
+  return index >= 0 ? normalized.slice(index + marker.length) : "";
+}
+
 function samePage(a, b) {
   try {
     const ua = new URL(a);
@@ -521,18 +548,17 @@ function safeInlineUrl(raw) {
   };
 }
 
-function startDownload(url, filename) {
+function startDownload(url, filename, headers = []) {
   return new Promise((resolve, reject) => {
     try {
-      chrome.downloads.download(
-        { url, filename, conflictAction: "uniquify", saveAs: false },
-        (id) => {
-          const error = chrome.runtime.lastError;
-          if (error) reject(new Error(error.message || String(error)));
-          else if (id == null) reject(new Error("下载没有启动"));
-          else resolve(id);
-        }
-      );
+      const options = { url, filename, conflictAction: "uniquify", saveAs: false };
+      if (headers.length) options.headers = headers;
+      chrome.downloads.download(options, (id) => {
+        const error = chrome.runtime.lastError;
+        if (error) reject(new Error(error.message || String(error)));
+        else if (id == null) reject(new Error("下载没有启动"));
+        else resolve(id);
+      });
     } catch (e) {
       reject(e);
     }
@@ -552,6 +578,16 @@ function searchDownload(id) {
   });
 }
 
+function cancelBrowserDownload(id) {
+  try {
+    chrome.downloads.cancel(id, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
 function downloadFailure(item) {
   const code = item && item.error ? String(item.error) : "";
   const messages = {
@@ -564,24 +600,30 @@ function downloadFailure(item) {
   return messages[code] || `浏览器没能写入文件${code ? `（${code}）` : ""}`;
 }
 
-function waitForDownload(id, signal) {
+function waitForDownload(id, signal, options = {}) {
+  const { onProgress = null, maxMs = 10 * 60 * 1000, idleMs = 0 } = options;
   return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
     let done = false;
-    let timer = null;
     let poll = null;
+    let lastBytes = -1;
+    let lastProgressAt = startedAt;
 
     const cleanup = () => {
       chrome.downloads.onChanged.removeListener(onChanged);
       if (signal) signal.removeEventListener("abort", onAbort);
-      if (timer) clearTimeout(timer);
       if (poll) clearInterval(poll);
     };
     const finish = (error, item) => {
       if (done) return;
       done = true;
       cleanup();
-      if (error) reject(error);
-      else resolve(item);
+      if (error) {
+        cancelBrowserDownload(id);
+        reject(error);
+      } else {
+        resolve(item);
+      }
     };
     const inspect = async () => {
       if (done) return;
@@ -590,12 +632,39 @@ function waitForDownload(id, signal) {
         finish(new Error("浏览器没有找到这次下载"));
         return;
       }
-      if (item.state === "complete") finish(null, item);
-      else if (item.state === "interrupted") finish(new Error(downloadFailure(item)));
+      const bytes = Number(item.bytesReceived) || 0;
+      if (bytes !== lastBytes) {
+        lastBytes = bytes;
+        lastProgressAt = Date.now();
+      }
+      if (onProgress) {
+        try {
+          onProgress(item);
+        } catch (e) {
+          /* ignore progress callback errors */
+        }
+      }
+      if (item.state === "complete") {
+        finish(null, item);
+        return;
+      }
+      if (item.state === "interrupted") {
+        const error = new Error(downloadFailure(item));
+        error.downloadCode = String(item.error || "");
+        finish(error);
+        return;
+      }
+      if (maxMs && Date.now() - startedAt > maxMs) {
+        finish(new Error("下载时间过长，先停下来了"));
+        return;
+      }
+      if (idleMs && Date.now() - lastProgressAt > idleMs) {
+        finish(new Error("下载长时间没有进展，先停下来了"));
+      }
     };
     const onChanged = (delta) => {
       if (delta.id !== id) return;
-      if (delta.state || delta.error) inspect();
+      if (delta.state || delta.error || delta.bytesReceived) inspect();
     };
     const onAbort = () => finish(abortError());
 
@@ -607,10 +676,51 @@ function waitForDownload(id, signal) {
       }
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    timer = setTimeout(() => finish(new Error("下载写入超时，先停下来了")), 10 * 60 * 1000);
-    poll = setInterval(inspect, 5000);
+    poll = setInterval(inspect, 2000);
     inspect();
   });
+}
+
+async function headSize(url, credentials, signal) {
+  if (signal && signal.aborted) return 0;
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const res = await fetch(url, {
+      method: "HEAD",
+      credentials,
+      cache: "no-store",
+      signal: ctrl.signal
+    });
+    if (!res.ok) return 0;
+    return Number(res.headers.get("content-length")) || 0;
+  } catch (e) {
+    return 0;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function probeVideoSize(candidates, signal) {
+  for (const url of candidates.slice(0, 2)) {
+    for (const credentials of credentialModesFor(url)) {
+      const size = await headSize(url, credentials, signal);
+      if (size) return size;
+    }
+  }
+  return 0;
+}
+
+function videoExtension(video) {
+  const mime = String((video && video.mime) || "").toLowerCase();
+  if (mime.includes("webm")) return "webm";
+  if (mime.includes("quicktime")) return "mov";
+  if (mime.includes("matroska")) return "mkv";
+  if (mime.includes("mp4")) return "mp4";
+  return extForBlob(null, (video && video.url) || "", "mp4");
 }
 
 /* ------------------------------------------------------------------ */
@@ -736,7 +846,7 @@ function metadataLines(record) {
   return lines;
 }
 
-function postMarkdown(record, imageFiles, videoFiles, failed, failedMedia) {
+function postMarkdown(record, imageFiles, videoFiles, externalVideos, failed, failedMedia) {
   let body = String(record.markdown || "").trim() || String(record.text || "").trim();
   const replacements = [...imageFiles].sort((a, b) => b.source.length - a.source.length);
   for (const item of replacements) {
@@ -752,6 +862,15 @@ function postMarkdown(record, imageFiles, videoFiles, failed, failedMedia) {
   }
   if (videoFiles.length) {
     sections.push(["## 视频", ...videoFiles.map((item) => `- ${item.name}`)].join("\n"));
+  }
+  if (externalVideos.length) {
+    sections.push(
+      [
+        "## 视频（ZIP 外单独保存）",
+        ...externalVideos.map((item) => `- ${item.path}`),
+        "这些视频太大，没有打进 ZIP，已经和 ZIP 保存在同一个下载目录下（上面的路径相对于 ZIP 所在目录）。"
+      ].join("\n")
+    );
   }
   if (failed > 0) sections.push(`> ${failed} 个媒体文件没有下载成功。`);
   if (failedMedia.length) {
@@ -774,7 +893,7 @@ function postMarkdown(record, imageFiles, videoFiles, failed, failedMedia) {
   return `${sections.filter(Boolean).join("\n\n")}\n`;
 }
 
-function metaJson(record, imageFiles, videoFiles, failed, failedMedia) {
+function metaJson(record, imageFiles, videoFiles, externalVideos, failed, failedMedia) {
   return {
     title: record.title || "",
     author: record.author || "",
@@ -787,6 +906,11 @@ function metaJson(record, imageFiles, videoFiles, failed, failedMedia) {
     downloadedAt: new Date().toISOString(),
     images: imageFiles.map((item) => item.name),
     videos: videoFiles.map((item) => item.name),
+    externalVideos: externalVideos.map((item) => ({
+      name: item.name,
+      path: item.path,
+      url: item.source
+    })),
     failed,
     failedMedia,
     notes: Array.isArray(record.notes) ? record.notes : []
@@ -830,12 +954,107 @@ async function runDownload(entry) {
   const images = Array.isArray(media.images) ? media.images.slice(0, MAX_IMAGES) : [];
   const videos = Array.isArray(media.videos) ? media.videos.slice(0, 4) : [];
   const folder = downloadFolderFor(job.platformLabel || record.platformLabel);
-  const zipName = `${zipBaseName(record)}.zip`;
+  const baseName = zipBaseName(record);
+  const zipName = `${baseName}.zip`;
+  // 单独视频放在后缀目录，避免用户把 ZIP 解压到同名目录时和 ZIP 内的 videos/ 撞名
+  const externalFolder = `${baseName} (大视频)`;
   const entries = [];
   const imageFiles = [];
   const videoFiles = [];
+  const externalVideos = [];
   const failedMedia = [];
   let failed = 0;
+
+  // 大视频不再塞进 service worker 内存，直接让 Chrome 下载到 ZIP 同级的文件夹。
+  const saveVideoDirect = async (video, sources, index) => {
+    throwIfAborted(signal);
+    let lastError = null;
+    for (const source of sources) {
+      if (!source) continue;
+      const name = `videos/${pad2(externalVideos.length + 1)}.${videoExtension(video)}`;
+      const path = `${externalFolder}/${name}`;
+      const referer = VIDEO_REFERERS[platform];
+      const headers = referer ? [{ name: "Referer", value: referer }] : [];
+      let id = null;
+      try {
+        throwIfAborted(signal);
+        try {
+          id = await startDownload(source, `${folder}/${path}`, headers);
+        } catch (e) {
+          if (!headers.length) throw e;
+          // Chrome 把 Referer 当作 unsafe header 拒绝；去掉后重试。
+          // 少数严格防盗链的 CDN 因此仍可能拒绝大视频直连。
+          id = await startDownload(source, `${folder}/${path}`);
+        }
+        let lastTick = 0;
+        const item = await waitForDownload(id, signal, {
+          maxMs: VIDEO_DOWNLOAD_MAX_MS,
+          idleMs: VIDEO_DOWNLOAD_IDLE_MS,
+          onProgress: (item) => {
+            const now = Date.now();
+            if (now - lastTick < 500) return;
+            lastTick = now;
+            const got = Number(item.bytesReceived) || 0;
+            const total = Number(item.totalBytes) || 0;
+            const mb = (value) => (value / 1048576).toFixed(1) + "MB";
+            const amount = total > 0 ? `${mb(got)} / ${mb(total)}` : mb(got);
+            const fraction = total > 0 ? Math.max(0, Math.min(1, got / total)) : 0.5;
+            updateJob(entry, {
+              label: `下载视频 ${index + 1} / ${videos.length} · ${amount}`,
+              ratio: 0.66 + 0.22 * ((index + fraction) / Math.max(1, videos.length))
+            });
+          }
+        });
+        const actualPath =
+          relativeDownloadPath(item && item.filename, folder) ||
+          String((item && item.filename) || "").replace(/\\/g, "/") ||
+          path;
+        if (/^(text\/|application\/(json|xml))/i.test(String((item && item.mime) || ""))) {
+          try {
+            chrome.downloads.removeFile(id, () => {
+              void chrome.runtime.lastError;
+            });
+          } catch (e) {
+            /* ignore */
+          }
+          throw new Error("返回的不是视频");
+        }
+        const fileSize = Number(item && item.fileSize);
+        if (Number.isFinite(fileSize) && fileSize <= 0) {
+          try {
+            chrome.downloads.removeFile(id, () => {
+              void chrome.runtime.lastError;
+            });
+          } catch (e) {
+            /* ignore */
+          }
+          throw new Error("空文件");
+        }
+        const actualName = actualPath.split("/").pop() || name;
+        externalVideos.push({
+          source,
+          name: actualName,
+          path: actualPath,
+          downloadId: id
+        });
+        return;
+      } catch (e) {
+        if (signal.aborted) throw abortError();
+        if (e && e.aborted) throw e;
+        // 用户取消、磁盘满、文件名/大小被浏览器拒绝时，换下一个地址也没用；
+        // 只有网络/HTTP/内容问题才继续试 fallback。
+        if (
+          /^(USER_CANCELED|USER_SHUTDOWN|FILE_NO_SPACE|FILE_ACCESS_DENIED|FILE_NAME_TOO_LONG|FILE_TOO_LARGE)$/.test(
+            String((e && e.downloadCode) || "")
+          )
+        ) {
+          throw e;
+        }
+        lastError = e;
+      }
+    }
+    throw lastError || new Error("下载失败");
+  };
 
   Object.assign(job, {
     title: record.title || "",
@@ -903,37 +1122,70 @@ async function runDownload(entry) {
         failed += 1;
         continue;
       }
-      try {
-        let lastTick = 0;
-        const hit = await fetchBinary(mediaCandidates(raw, platform, video.fallbacks), {
-          signal,
-          maxBytes: MAX_VIDEO_BYTES,
-          cache: "no-store",
-          onBytes: (bytes, total) => {
-            const now = Date.now();
-            if (now - lastTick < 500) return;
-            lastTick = now;
-            const mb = (value) => (value / 1048576).toFixed(1) + "MB";
-            const amount = total ? `${mb(bytes)} / ${mb(total)}` : mb(bytes);
-            // 按已下载字节推进进度条；不知道总大小时停在半程
-            const fraction = total ? Math.max(0, Math.min(1, bytes / total)) : 0.5;
-            updateJob(entry, {
-              label: `下载视频 ${i + 1} / ${videos.length} · ${amount}`,
-              ratio: 0.66 + 0.22 * ((i + fraction) / Math.max(1, videos.length))
-            });
+      const candidates = mediaCandidates(raw, platform, video.fallbacks);
+      let direct = Number(video.size) > MAX_VIDEO_BYTES;
+      // YouTube 的 muxed 格式常常不报 contentLength，先 HEAD 一次；
+      // 其他平台 HEAD 可能被防盗链拒绝，直接走 fetch，超限后再转直连。
+      if (!direct && !Number(video.size) && platform === "youtube") {
+        const probed = await probeVideoSize(candidates, signal);
+        direct = probed > MAX_VIDEO_BYTES;
+      }
+      let videoError = null;
+      if (direct) {
+        try {
+          await saveVideoDirect(video, candidates, i);
+        } catch (e) {
+          videoError = e;
+        }
+      } else {
+        try {
+          let lastTick = 0;
+          const hit = await fetchBinary(candidates, {
+            signal,
+            maxBytes: MAX_VIDEO_BYTES,
+            cache: "no-store",
+            onBytes: (bytes, total) => {
+              const now = Date.now();
+              if (now - lastTick < 500) return;
+              lastTick = now;
+              const mb = (value) => (value / 1048576).toFixed(1) + "MB";
+              const amount = total ? `${mb(bytes)} / ${mb(total)}` : mb(bytes);
+              // 按已下载字节推进进度条；不知道总大小时停在半程
+              const fraction = total ? Math.max(0, Math.min(1, bytes / total)) : 0.5;
+              updateJob(entry, {
+                label: `下载视频 ${i + 1} / ${videos.length} · ${amount}`,
+                ratio: 0.66 + 0.22 * ((i + fraction) / Math.max(1, videos.length))
+              });
+            }
+          });
+          const name = `videos/${pad2(videoFiles.length + 1)}.${extForBlob(hit.blob, raw, "mp4")}`;
+          entries.push({ name, blob: hit.blob });
+          videoFiles.push({ source: raw, name });
+        } catch (e) {
+          // 最高清晰度超过 80MB 时，改用 Chrome 直接下载到磁盘
+          if (e && e.tooLarge) {
+            try {
+              await saveVideoDirect(video, candidates, i);
+            } catch (directError) {
+              videoError = directError;
+            }
+          } else {
+            videoError = e;
           }
-        });
-        const name = `videos/${pad2(videoFiles.length + 1)}.${extForBlob(hit.blob, raw, "mp4")}`;
-        entries.push({ name, blob: hit.blob });
-        videoFiles.push({ source: raw, name });
-      } catch (e) {
+        }
+      }
+      if (videoError) {
         if (signal.aborted) throw abortError();
-        if (e && e.aborted) throw e;
+        if (videoError && videoError.aborted) throw videoError;
         failed += 1;
-        failedMedia.push({ kind: "video", url: raw, error: String((e && e.message) || e) });
+        failedMedia.push({
+          kind: "video",
+          url: raw,
+          error: String((videoError && videoError.message) || videoError)
+        });
       }
       updateJob(entry, {
-        videoCount: videoFiles.length,
+        videoCount: videoFiles.length + externalVideos.length,
         failed,
         ratio: 0.66 + 0.22 * ((i + 1) / Math.max(1, videos.length))
       });
@@ -945,17 +1197,18 @@ async function runDownload(entry) {
   throwIfAborted(signal);
   entries.push({
     name: "post.md",
-    data: `\ufeff${postMarkdown(record, imageFiles, videoFiles, failed, failedMedia)}`
+    data: `\ufeff${postMarkdown(record, imageFiles, videoFiles, externalVideos, failed, failedMedia)}`
   });
   entries.push({
     name: "meta.json",
-    data: JSON.stringify(metaJson(record, imageFiles, videoFiles, failed, failedMedia), null, 2)
+    data: JSON.stringify(metaJson(record, imageFiles, videoFiles, externalVideos, failed, failedMedia), null, 2)
   });
 
-  const count = imageFiles.length + videoFiles.length;
+  const count = imageFiles.length + videoFiles.length + externalVideos.length;
   Object.assign(job, {
     imageCount: imageFiles.length,
-    videoCount: videoFiles.length,
+    videoCount: videoFiles.length + externalVideos.length,
+    externalVideoCount: externalVideos.length,
     count,
     failed,
     folder,
@@ -1019,7 +1272,9 @@ async function runDownload(entry) {
     zipName,
     count,
     imageCount: imageFiles.length,
-    videoCount: videoFiles.length,
+    videoCount: videoFiles.length + externalVideos.length,
+    externalVideoCount: externalVideos.length,
+    externalVideos: externalVideos.map((item) => ({ name: item.name, path: item.path })),
     failed,
     title: record.title || "",
     folder,

@@ -18,6 +18,7 @@ import {
 } from "./msg-guard.js";
 
 export const MAX_IMAGES = 30;
+// 超过这个大小的视频不再塞进 ZIP，后台改用 chrome.downloads 直接下载到磁盘
 export const MAX_VIDEO_BYTES = 80 * 1024 * 1024;
 const MAX_VIDEOS = 4;
 const READ_TIMEOUT = 120000;
@@ -163,7 +164,7 @@ async function resolveTab(url, tabId) {
 /* 页面脚本                                                            */
 /* ------------------------------------------------------------------ */
 
-const COLLECTOR_VERSION = 24;
+const COLLECTOR_VERSION = 25;
 const BRIDGE_PROTOCOL = 4;
 
 async function pingBridge(tabId) {
@@ -757,6 +758,8 @@ export async function collectUrl(url, options = {}) {
       kind: video.kind || "video",
       poster: video.poster || "",
       note: video.note || "",
+      size: Number(video.size) || 0,
+      mime: String(video.mime || ""),
       fallbacks: Array.isArray(video.fallbacks)
         ? video.fallbacks.map(httpOnly).filter(Boolean).slice(0, 8)
         : []

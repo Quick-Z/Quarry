@@ -309,8 +309,11 @@ function summaryOf(current) {
   const bits = [];
   const images = positive(current && current.imageCount);
   const videos = positive(current && current.videoCount);
+  const externalVideos = positive(current && current.externalVideoCount);
   if (images) bits.push(`${images} 张图`);
-  if (videos) bits.push(`${videos} 个视频`);
+  if (videos) {
+    bits.push(`${videos} 个视频${externalVideos ? `（${externalVideos} 个在 ZIP 外）` : ""}`);
+  }
   if (!images && !videos) {
     const count = positive(current && current.count);
     if (count) bits.push(`${count} 个文件`);

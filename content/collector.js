@@ -9,7 +9,7 @@
  * 或平台接口一次拿全，只有 JSON 读不到时才在 DOM 兜底里从头到尾翻一遍轮播。
  */
 (() => {
-  const VERSION = 24;
+  const VERSION = 25;
   // S5 / S6：版本号和 teardown 不再挂在 window 上（页面可写、可零成本识别），也不再替换全局 postMessage。
   // 改成私有探测事件：已有实例在捕获阶段回 { version, teardown } 并拦下事件。
   // 版本一样或更新就跳过；旧的先摘掉监听再装新的，老标签页不用刷新也能用上新采集器（后台按版本号补注入）。
@@ -2617,6 +2617,8 @@
           fallbacks: urls.slice(1),
           kind: "video",
           poster,
+          size: Number(chosen?.contentLength) || 0,
+          mime: String(chosen?.mimeType || "").split(";")[0].trim().toLowerCase(),
           note: muxed.length ? "" : "可能是无声画面"
         }
       ],
